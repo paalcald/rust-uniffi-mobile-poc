@@ -137,6 +137,17 @@ re-raised on the polling thread, so it surfaces as `InternalException` /
   normally. Swift callers needing cancellation must wrap the call (for
   example a separate cancel method on a Rust handle) or use the event-loop
   approach.
+
+  This is a gap in UniFFI's Swift generator, not in Rust: every Rust future
+  already has a cancel entry point, and our render stops when its future is
+  dropped. As of December 2026 no release fixes it (0.33.0 is the latest,
+  and `main` is unchanged). Open upstream work:
+  [PR #3057](https://github.com/mozilla/uniffi-rs/pull/3057) (opt-in Task
+  cancellation via `bindings.swift.async_cancellable`),
+  [PR #3007](https://github.com/mozilla/uniffi-rs/pull/3007) and
+  [issue #2771](https://github.com/mozilla/uniffi-rs/issues/2771). Once one
+  of these ships, upgrading (and enabling the option, for #3057) should be
+  enough. The Rust side needs no change.
 - Rust callers cancel by dropping the future, as usual.
 
 ### Progress
@@ -170,7 +181,8 @@ let info = try await track.renderToFileAsync(outputPath: out.path, format: .matc
 
 - The call site is idiomatic in both languages; Kotlin gets structured
   cancellation for free.
-- Swift cancellation does not reach Rust with UniFFI 0.33 (see above).
+- Swift cancellation does not reach Rust with UniFFI 0.33 (see above;
+  upstream: [PR #3057](https://github.com/mozilla/uniffi-rs/pull/3057)).
 - Every poll and the wake-up are FFI crossings, and each render creates a
   thread; the cost is fixed per call, independent of render length.
 - The generated Kotlin needs `kotlinx-coroutines-core` on the classpath
