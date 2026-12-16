@@ -23,7 +23,9 @@
 //! internal defaults for the PoC.
 
 use super::{db_to_linear, one_pole_coef};
+use crate::error::AudioError;
 use crate::limits;
+use crate::units::{Channels, SampleRate};
 
 const DETECTOR_RELEASE_S: f64 = 0.010;
 const HOLD_S: f64 = 0.050;
@@ -31,14 +33,25 @@ const ATTACK_S: f64 = 0.001;
 const RELEASE_S: f64 = 0.100;
 pub(crate) const FLOOR_DB: f64 = -60.0;
 
-pub(crate) fn validate(threshold_db: f32) -> Result<(), String> {
-    let (lo, hi) = (limits::NOISE_GATE_MIN_DB, limits::NOISE_GATE_MAX_DB);
-    if threshold_db.is_finite() && (lo..=hi).contains(&threshold_db) {
-        Ok(())
-    } else {
-        Err(format!(
-            "noise-gate threshold {threshold_db} dBFS outside {lo}–{hi} dBFS"
-        ))
+/// A gate threshold in dBFS within [`limits::NOISE_GATE_MIN_DB`] ..=
+/// [`limits::NOISE_GATE_MAX_DB`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Threshold(f32);
+
+impl Threshold {
+    pub fn new(dbfs: f32) -> Result<Self, AudioError> {
+        let (lo, hi) = (limits::NOISE_GATE_MIN_DB, limits::NOISE_GATE_MAX_DB);
+        if dbfs.is_finite() && (lo..=hi).contains(&dbfs) {
+            Ok(Self(dbfs))
+        } else {
+            Err(AudioError::InvalidFilterSettings {
+                detail: format!("noise-gate threshold {dbfs} dBFS outside {lo}–{hi} dBFS"),
+            })
+        }
+    }
+
+    pub fn dbfs(self) -> f32 {
+        self.0
     }
 }
 
@@ -46,7 +59,7 @@ pub(crate) fn validate(threshold_db: f32) -> Result<(), String> {
 /// chunks of one stream. The output doesn't depend on how the stream is
 /// chunked.
 pub(crate) struct NoiseGate {
-    channels: usize,
+    channels: Channels,
     threshold: f64,
     floor: f64,
     det_coef: f64,
@@ -59,18 +72,16 @@ pub(crate) struct NoiseGate {
 }
 
 impl NoiseGate {
-    /// `threshold_db` must pass [`validate`].
-    pub fn new(threshold_db: f32, sample_rate_hz: u32, channels: usize) -> Self {
-        assert!((1..=limits::MAX_CHANNELS as usize).contains(&channels));
+    pub fn new(threshold: Threshold, rate: SampleRate, channels: Channels) -> Self {
         let floor = db_to_linear(FLOOR_DB);
         Self {
             channels,
-            threshold: db_to_linear(f64::from(threshold_db)),
+            threshold: db_to_linear(f64::from(threshold.dbfs())),
             floor,
-            det_coef: one_pole_coef(DETECTOR_RELEASE_S, sample_rate_hz),
-            attack: one_pole_coef(ATTACK_S, sample_rate_hz),
-            release: one_pole_coef(RELEASE_S, sample_rate_hz),
-            hold_frames: (HOLD_S * f64::from(sample_rate_hz)) as u32,
+            det_coef: one_pole_coef(DETECTOR_RELEASE_S, rate),
+            attack: one_pole_coef(ATTACK_S, rate),
+            release: one_pole_coef(RELEASE_S, rate),
+            hold_frames: rate.frames_in_seconds(HOLD_S) as u32,
             env: 0.0,
             hold: 0,
             gain: floor,
@@ -79,7 +90,7 @@ impl NoiseGate {
 
     /// Gates whole interleaved frames in place.
     pub fn process(&mut self, samples: &mut [f32]) {
-        for frame in samples.chunks_exact_mut(self.channels) {
+        for frame in samples.chunks_exact_mut(self.channels.count()) {
             let peak = frame.iter().fold(0.0f64, |m, &x| m.max(f64::from(x.abs())));
             self.env = if peak > self.env {
                 peak
@@ -115,6 +126,14 @@ impl NoiseGate {
 mod tests {
     use super::*;
 
+    fn gate(db: f32, rate: u32, channels: usize) -> NoiseGate {
+        NoiseGate::new(
+            Threshold::new(db).unwrap(),
+            SampleRate::new(rate).unwrap(),
+            Channels::new(channels as u16).unwrap(),
+        )
+    }
+
     const RATE: u32 = 48_000;
 
     fn ms(n: f64) -> usize {
@@ -143,7 +162,7 @@ mod tests {
     #[test]
     fn silence_stays_silent() {
         let mut x = vec![0.0f32; RATE as usize];
-        NoiseGate::new(-40.0, RATE, 2).process(&mut x);
+        gate(-40.0, RATE, 2).process(&mut x);
         assert!(x.iter().all(|&v| v == 0.0));
     }
 
@@ -151,7 +170,7 @@ mod tests {
     fn signal_below_threshold_is_attenuated_to_the_floor() {
         let inp = tone(-50.0, RATE as usize);
         let mut out = inp.clone();
-        NoiseGate::new(-40.0, RATE, 1).process(&mut out);
+        gate(-40.0, RATE, 1).process(&mut out);
         // Starts closed, so it's at the floor from the start.
         assert!((atten_db(&out, &inp) - FLOOR_DB).abs() < 0.5);
     }
@@ -160,7 +179,7 @@ mod tests {
     fn signal_above_threshold_passes_after_attack() {
         let inp = tone(-20.0, RATE as usize);
         let mut out = inp.clone();
-        NoiseGate::new(-40.0, RATE, 1).process(&mut out);
+        gate(-40.0, RATE, 1).process(&mut out);
         // Fully open within ~10 attack time constants.
         let from = ms(10.0);
         assert!(atten_db(&out[from..], &inp[from..]).abs() < 0.01);
@@ -171,7 +190,7 @@ mod tests {
         let mut inp = tone(-20.0, ms(500.0));
         inp.extend(tone(-60.0, ms(1000.0)));
         let mut out = inp.clone();
-        NoiseGate::new(-40.0, RATE, 1).process(&mut out);
+        gate(-40.0, RATE, 1).process(&mut out);
 
         let drop = ms(500.0);
         let window = |start_ms: f64| {
@@ -201,7 +220,7 @@ mod tests {
         inp.extend(vec![0.0; ms(20.0)]);
         inp.extend(tone(-20.0, ms(300.0)));
         let mut out = inp.clone();
-        NoiseGate::new(-40.0, RATE, 1).process(&mut out);
+        gate(-40.0, RATE, 1).process(&mut out);
         let after = ms(320.0);
         // No re-attack after a 20 ms gap: the gain stayed at 1.
         assert!(atten_db(&out[after..after + ms(2.0)], &inp[after..after + ms(2.0)]).abs() < 0.01);
@@ -213,7 +232,7 @@ mod tests {
         let l = tone(-20.0, RATE as usize);
         let r = tone(-60.0, RATE as usize);
         let mut x: Vec<f32> = l.iter().zip(&r).flat_map(|(&a, &b)| [a, b]).collect();
-        NoiseGate::new(-40.0, RATE, 2).process(&mut x);
+        gate(-40.0, RATE, 2).process(&mut x);
         let r_out: Vec<f32> = x.iter().skip(1).step_by(2).copied().collect();
         let from = ms(10.0);
         assert!(atten_db(&r_out[from..], &r[from..]).abs() < 0.01);
@@ -222,7 +241,7 @@ mod tests {
     #[test]
     fn extreme_input_stays_finite() {
         let mut x = vec![f32::MAX, -f32::MAX, 1e-38, 0.0];
-        NoiseGate::new(0.0, RATE, 2).process(&mut x);
+        gate(0.0, RATE, 2).process(&mut x);
         assert!(x.iter().all(|v| v.is_finite()));
     }
 
@@ -231,8 +250,8 @@ mod tests {
         let mut x = tone(-20.0, ms(300.0));
         x.extend(tone(-60.0, ms(300.0)));
         let mut whole = x.clone();
-        NoiseGate::new(-40.0, RATE, 1).process(&mut whole);
-        let mut g = NoiseGate::new(-40.0, RATE, 1);
+        gate(-40.0, RATE, 1).process(&mut whole);
+        let mut g = gate(-40.0, RATE, 1);
         for c in x.chunks_mut(41) {
             g.process(c);
         }
@@ -241,10 +260,10 @@ mod tests {
 
     #[test]
     fn validation_range() {
-        assert!(validate(-96.0).is_ok());
-        assert!(validate(0.0).is_ok());
+        assert!(Threshold::new(-96.0).is_ok());
+        assert!(Threshold::new(0.0).is_ok());
         for bad in [-96.1, 0.1, f32::NAN, f32::NEG_INFINITY] {
-            assert!(validate(bad).is_err(), "{bad}");
+            assert!(Threshold::new(bad).is_err(), "{bad}");
         }
     }
 }

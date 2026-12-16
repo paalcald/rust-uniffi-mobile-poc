@@ -1,52 +1,63 @@
 //! In-memory audio representation.
 //!
 //! Layout: **interleaved `f32`**, nominal range [-1.0, 1.0]. Frame `f`,
-//! channel `c` lives at `samples[f * channels + c]`. One frame is one sample
-//! for each channel.
+//! channel `c` lives at `samples[f * channels + c]`.
+
+use crate::edit::settings::TrimRange;
+use crate::units::{Channels, Frames, Millis, SampleRate};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AudioBuffer {
     samples: Vec<f32>,
-    channels: u16,
-    sample_rate_hz: u32,
+    channels: Channels,
+    rate: SampleRate,
 }
 
 impl AudioBuffer {
-    /// `samples.len()` must be a multiple of `channels`.
-    pub fn new(samples: Vec<f32>, channels: u16, sample_rate_hz: u32) -> Self {
-        assert!(channels > 0, "channel count must be positive");
+    /// `samples.len()` must be a whole number of frames. That is an internal
+    /// invariant (the decoder guarantees it), so it is asserted, not returned.
+    pub fn new(samples: Vec<f32>, channels: Channels, rate: SampleRate) -> Self {
         assert_eq!(
-            samples.len() % usize::from(channels),
+            samples.len() % channels.count(),
             0,
             "interleaved sample count must be a whole number of frames"
         );
         Self {
             samples,
             channels,
-            sample_rate_hz,
+            rate,
         }
     }
 
-    pub fn channels(&self) -> u16 {
+    pub fn channels(&self) -> Channels {
         self.channels
     }
 
-    pub fn sample_rate_hz(&self) -> u32 {
-        self.sample_rate_hz
+    pub fn rate(&self) -> SampleRate {
+        self.rate
     }
 
-    pub fn frames(&self) -> usize {
-        self.samples.len() / usize::from(self.channels)
+    pub fn frames(&self) -> Frames {
+        Frames::new(self.samples.len() / self.channels.count())
     }
 
+    /// Rounded down, so it always maps to a frame inside the buffer.
+    pub fn duration(&self) -> Millis {
+        self.rate.duration_of(self.frames())
+    }
+
+    /// All samples. Production code reads through [`Self::samples_in`], so a
+    /// trim can't be bypassed; tests inspect whole buffers.
+    #[cfg(test)]
     pub fn samples(&self) -> &[f32] {
         &self.samples
     }
 
-    /// Duration in whole milliseconds, rounded **down**, so `duration_ms`
-    /// always maps to a frame index inside the buffer.
-    pub fn duration_ms(&self) -> u64 {
-        self.frames() as u64 * 1000 / u64::from(self.sample_rate_hz)
+    /// The interleaved samples of `range`. A [`TrimRange`] is only built
+    /// against this buffer's length, so it is always in bounds.
+    pub fn samples_in(&self, range: TrimRange) -> &[f32] {
+        let ch = self.channels.count();
+        &self.samples[range.start().get() * ch..range.end().get() * ch]
     }
 }
 
@@ -54,17 +65,36 @@ impl AudioBuffer {
 mod tests {
     use super::*;
 
+    fn rate(hz: u32) -> SampleRate {
+        SampleRate::new(hz).unwrap()
+    }
+
     #[test]
-    fn stereo_frames() {
-        // frames: (0,10) (1,11) (2,12)
-        let b = AudioBuffer::new(vec![0.0, 10.0, 1.0, 11.0, 2.0, 12.0], 2, 1000);
-        assert_eq!(b.frames(), 3);
-        assert_eq!(b.duration_ms(), 3);
+    fn stereo_frames_and_duration() {
+        // 16 stereo frames at 8 kHz = 2 ms.
+        let b = AudioBuffer::new(vec![0.0; 32], Channels::Stereo, rate(8_000));
+        assert_eq!(b.frames(), Frames::new(16));
+        assert_eq!(b.duration(), Millis::new(2));
+    }
+
+    #[test]
+    fn samples_in_range() {
+        let b = AudioBuffer::new(
+            (0..32).map(|i| i as f32).collect(),
+            Channels::Stereo,
+            rate(8_000),
+        );
+        let r = TrimRange::new(Millis::new(1), Millis::new(2), &b).unwrap();
+        // frames 8..16, stereo
+        assert_eq!(
+            b.samples_in(r),
+            &(16..32).map(|i| i as f32).collect::<Vec<_>>()[..]
+        );
     }
 
     #[test]
     #[should_panic(expected = "whole number of frames")]
     fn rejects_partial_frames() {
-        AudioBuffer::new(vec![0.0; 3], 2, 1000);
+        AudioBuffer::new(vec![0.0; 3], Channels::Stereo, rate(8_000));
     }
 }

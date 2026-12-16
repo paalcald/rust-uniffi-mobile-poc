@@ -7,15 +7,24 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::audio::buffer::AudioBuffer;
 use crate::audio::wav::{self, Encoding, PcmBits};
-use crate::dsp::{high_pass, noise_gate};
-use crate::edit::settings::{self, EditSettings};
+use crate::dsp::{high_pass::Cutoff, noise_gate::Threshold};
+use crate::edit::settings::{EditSettings, TrimRange};
 use crate::error::AudioError;
 use crate::render;
+use crate::units::Millis;
 
 /// Version of the Rust core, so the apps can confirm which library they loaded.
 #[uniffi::export]
 pub fn core_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
+}
+
+/// The largest source file worth staging before calling
+/// [`AudioTrack::load`]. Apps can stop copying a picked document once it
+/// exceeds this. Every platform gets the same limit from one definition.
+#[uniffi::export]
+pub fn max_input_file_bytes() -> u64 {
+    crate::limits::MAX_INPUT_FILE_BYTES
 }
 
 /// Metadata of a loaded source track.
@@ -116,11 +125,10 @@ impl AudioTrack {
 
     pub fn info(&self) -> TrackInfo {
         TrackInfo {
-            duration_ms: self.source.duration_ms(),
-            sample_rate_hz: self.source.sample_rate_hz(),
-            // Validation guarantees 1..=2 channels.
-            channels: self.source.channels() as u8,
-            frame_count: self.source.frames() as u64,
+            duration_ms: self.source.duration().get(),
+            sample_rate_hz: self.source.rate().hz(),
+            channels: self.source.channels().count() as u8,
+            frame_count: self.source.frames().get() as u64,
             // Validation guarantees 8..=32.
             bits_per_sample: self.encoding.bits as u8,
             is_float: self.encoding.float,
@@ -131,13 +139,7 @@ impl AudioTrack {
     /// `info().duration_ms` means "to the very end", including the
     /// sub-millisecond tail. On error the previous trim is kept.
     pub fn set_trim(&self, start_ms: u64, end_ms: u64) -> Result<(), AudioError> {
-        let trim = settings::trim_frames(
-            start_ms,
-            end_ms,
-            self.source.sample_rate_hz(),
-            self.source.frames(),
-        )
-        .map_err(|detail| AudioError::InvalidTrimRange { detail })?;
+        let trim = TrimRange::new(Millis::new(start_ms), Millis::new(end_ms), &self.source)?;
         self.settings().trim = Some(trim);
         Ok(())
     }
@@ -150,22 +152,20 @@ impl AudioTrack {
     /// Enables (`Some`) or disables (`None`) the high-pass filter. On error
     /// the previous setting is kept.
     pub fn set_high_pass(&self, settings: Option<HighPassSettings>) -> Result<(), AudioError> {
-        if let Some(s) = settings {
-            high_pass::validate(s.cutoff_hz, self.source.sample_rate_hz())
-                .map_err(|detail| AudioError::InvalidFilterSettings { detail })?;
-        }
-        self.settings().high_pass_hz = settings.map(|s| s.cutoff_hz);
+        let cutoff = settings
+            .map(|s| Cutoff::new(s.cutoff_hz, self.source.rate()))
+            .transpose()?;
+        self.settings().high_pass = cutoff;
         Ok(())
     }
 
     /// Enables (`Some`) or disables (`None`) the noise gate. On error the
     /// previous setting is kept.
     pub fn set_noise_gate(&self, settings: Option<NoiseGateSettings>) -> Result<(), AudioError> {
-        if let Some(s) = settings {
-            noise_gate::validate(s.threshold_db)
-                .map_err(|detail| AudioError::InvalidFilterSettings { detail })?;
-        }
-        self.settings().noise_gate_db = settings.map(|s| s.threshold_db);
+        let threshold = settings
+            .map(|s| Threshold::new(s.threshold_db))
+            .transpose()?;
+        self.settings().noise_gate = threshold;
         Ok(())
     }
 
@@ -183,7 +183,7 @@ impl AudioTrack {
                 detail: format!("{output_path}: refusing to overwrite the source file"),
             });
         }
-        let snapshot = self.settings().clone();
+        let snapshot = *self.settings();
         let bits = match format {
             OutputFormat::MatchSource => PcmBits::matching(self.encoding),
             OutputFormat::Pcm16 => PcmBits::Sixteen,
@@ -192,11 +192,11 @@ impl AudioTrack {
         let r = render::render_to_file(&self.source, &snapshot, output, bits)?;
         Ok(RenderInfo {
             output_path,
-            duration_ms: r.duration_ms,
-            sample_rate_hz: self.source.sample_rate_hz(),
-            channels: self.source.channels() as u8,
-            frame_count: r.frames as u64,
-            bits_per_sample: bits.bits() as u8,
+            duration_ms: r.duration.get(),
+            sample_rate_hz: self.source.rate().hz(),
+            channels: self.source.channels().count() as u8,
+            frame_count: r.frames.get() as u64,
+            bits_per_sample: r.bits.bits() as u8,
             clipped_samples: r.clipped_samples,
         })
     }

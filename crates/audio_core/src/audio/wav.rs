@@ -11,11 +11,14 @@
 //! taken as-is; out-of-range values are clamped on export, not on import.
 //! Non-finite float samples (NaN, ±inf) make the file invalid.
 
-use std::io::{Read, Seek};
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek};
+use std::path::{Path, PathBuf};
 
 use crate::audio::buffer::AudioBuffer;
 use crate::error::AudioError;
 use crate::limits;
+use crate::units::{Channels, Frames, SampleRate};
 
 /// How the source file stored its samples. Used to resolve "match source"
 /// output.
@@ -55,14 +58,83 @@ impl PcmBits {
 /// Opens, validates and fully decodes a WAV file.
 pub(crate) fn read(path: &str) -> Result<(AudioBuffer, Encoding), AudioError> {
     let reader = hound::WavReader::open(path).map_err(|e| AudioError::from_read(e, path))?;
-    check_container(path, reader.spec())?;
-    let frames = validate(&reader)?;
-    let spec = reader.spec();
-    let encoding = Encoding {
-        bits: spec.bits_per_sample,
-        float: spec.sample_format == hound::SampleFormat::Float,
-    };
-    Ok((decode(reader, frames)?, encoding))
+    let header = Header::read(path, &reader)?;
+    let encoding = header.encoding;
+    Ok((decode(reader, header)?, encoding))
+}
+
+/// A WAV header that passed every check: supported encoding, tightly packed
+/// samples, mono/stereo, supported rate, at least 1 ms, and within the
+/// duration and memory limits. Only [`Header::read`] builds one, and
+/// [`decode`] requires one, so an unvalidated file can't be decoded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Header {
+    channels: Channels,
+    rate: SampleRate,
+    frames: Frames,
+    encoding: Encoding,
+}
+
+impl Header {
+    fn read<R: Read>(path: &str, reader: &hound::WavReader<R>) -> Result<Self, AudioError> {
+        let spec = reader.spec();
+
+        let encoding = match (spec.sample_format, spec.bits_per_sample) {
+            (hound::SampleFormat::Int, bits @ (8 | 16 | 24 | 32)) => {
+                Encoding { bits, float: false }
+            }
+            (hound::SampleFormat::Float, 32) => Encoding {
+                bits: 32,
+                float: true,
+            },
+            (fmt, bits) => {
+                return Err(AudioError::UnsupportedFormat {
+                    detail: format!("{fmt:?} {bits}-bit samples"),
+                });
+            }
+        };
+        let channels = Channels::new(spec.channels)?;
+        let rate = SampleRate::new(spec.sample_rate)?;
+        check_container(path, channels, encoding)?;
+
+        // hound's `duration()` is the frame count declared by the data-chunk header.
+        let declared = u64::from(reader.duration());
+        // The public API works in whole milliseconds, so a usable track needs
+        // at least 1 ms: then its duration is >= 1 ms, and the whole track is
+        // always a valid trim range.
+        if declared * 1000 < u64::from(rate.hz()) {
+            return Err(AudioError::InvalidAudioData {
+                detail: format!("{declared} frames is shorter than 1 ms"),
+            });
+        }
+        let max_frames = limits::MAX_DURATION_SECONDS * u64::from(rate.hz());
+        if declared > max_frames {
+            return Err(AudioError::DurationLimitExceeded {
+                detail: format!(
+                    "{} ms exceeds the {} s limit",
+                    declared * 1000 / u64::from(rate.hz()),
+                    limits::MAX_DURATION_SECONDS
+                ),
+            });
+        }
+        let bytes = declared * channels.count() as u64 * size_of::<f32>() as u64;
+        if bytes > limits::MAX_DECODED_BYTES {
+            return Err(AudioError::DurationLimitExceeded {
+                detail: format!(
+                    "{bytes} bytes of decoded audio exceeds the {} byte memory budget",
+                    limits::MAX_DECODED_BYTES
+                ),
+            });
+        }
+        // Bounded by the duration limit, so this always fits.
+        let frames = Frames::new(usize::try_from(declared).expect("bounded by duration limit"));
+        Ok(Self {
+            channels,
+            rate,
+            frames,
+            encoding,
+        })
+    }
 }
 
 /// Rejects sample containers wider than the sample, e.g. 24-bit samples in
@@ -70,17 +142,17 @@ pub(crate) fn read(path: &str) -> Result<(AudioBuffer, Encoding), AudioError> {
 /// MSB-justified, but hound 3.5 reads the low three bytes, which would turn
 /// valid files into full-scale noise. hound doesn't expose the container
 /// size, so `block_align` is read from the `fmt ` chunk directly.
-fn check_container(path: &str, spec: hound::WavSpec) -> Result<(), AudioError> {
+fn check_container(path: &str, channels: Channels, encoding: Encoding) -> Result<(), AudioError> {
     let block_align = fmt_block_align(path).ok_or_else(|| AudioError::InvalidAudioData {
         detail: format!("{path}: no readable fmt chunk"),
     })?;
-    let packed = spec.channels * spec.bits_per_sample.div_ceil(8);
+    let packed = channels.as_u16() * encoding.bits.div_ceil(8);
     if block_align != packed {
         return Err(AudioError::UnsupportedFormat {
             detail: format!(
                 "{}-bit samples in {}-byte containers (only tightly packed samples are supported)",
-                spec.bits_per_sample,
-                block_align / spec.channels.max(1)
+                encoding.bits,
+                block_align / channels.as_u16()
             ),
         });
     }
@@ -90,7 +162,7 @@ fn check_container(path: &str, spec: hound::WavSpec) -> Result<(), AudioError> {
 /// `block_align` from the first `fmt ` chunk of a RIFF/WAVE file.
 fn fmt_block_align(path: &str) -> Option<u16> {
     use std::io::{BufReader, SeekFrom};
-    let mut f = BufReader::new(std::fs::File::open(path).ok()?);
+    let mut f = BufReader::new(File::open(path).ok()?);
     let mut riff = [0u8; 12];
     f.read_exact(&mut riff).ok()?;
     if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
@@ -111,74 +183,11 @@ fn fmt_block_align(path: &str) -> Option<u16> {
     }
 }
 
-/// Checks the header against the supported contract and limits. Returns the
-/// declared frame count.
-fn validate<R: Read>(reader: &hound::WavReader<R>) -> Result<usize, AudioError> {
-    let spec = reader.spec();
-
-    match (spec.sample_format, spec.bits_per_sample) {
-        (hound::SampleFormat::Int, 8 | 16 | 24 | 32) | (hound::SampleFormat::Float, 32) => {}
-        (fmt, bits) => {
-            return Err(AudioError::UnsupportedFormat {
-                detail: format!("{fmt:?} {bits}-bit samples"),
-            });
-        }
-    }
-
-    if !(limits::MIN_CHANNELS..=limits::MAX_CHANNELS).contains(&spec.channels) {
-        return Err(AudioError::UnsupportedChannelCount {
-            detail: format!("{} channels (mono or stereo only)", spec.channels),
-        });
-    }
-
-    if !(limits::MIN_SAMPLE_RATE_HZ..=limits::MAX_SAMPLE_RATE_HZ).contains(&spec.sample_rate) {
-        return Err(AudioError::UnsupportedFormat {
-            detail: format!("sample rate {} Hz", spec.sample_rate),
-        });
-    }
-
-    // hound's `duration()` is the frame count declared by the data-chunk header.
-    let frames = u64::from(reader.duration());
-    // The public API works in whole milliseconds, so a usable track needs at
-    // least 1 ms: then `duration_ms >= 1`, and trimming 0..duration_ms is
-    // always a valid range.
-    if frames * 1000 < u64::from(spec.sample_rate) {
-        return Err(AudioError::InvalidAudioData {
-            detail: format!("{frames} frames is shorter than 1 ms"),
-        });
-    }
-
-    let max_frames = limits::MAX_DURATION_SECONDS * u64::from(spec.sample_rate);
-    if frames > max_frames {
-        return Err(AudioError::DurationLimitExceeded {
-            detail: format!(
-                "{} ms exceeds the {} s limit",
-                frames * 1000 / u64::from(spec.sample_rate),
-                limits::MAX_DURATION_SECONDS
-            ),
-        });
-    }
-
-    let bytes = frames * u64::from(spec.channels) * size_of::<f32>() as u64;
-    if bytes > limits::MAX_DECODED_BYTES {
-        return Err(AudioError::DurationLimitExceeded {
-            detail: format!(
-                "{bytes} bytes of decoded audio exceeds the {} byte memory budget",
-                limits::MAX_DECODED_BYTES
-            ),
-        });
-    }
-
-    // Bounded by the checks above, so this always fits.
-    Ok(usize::try_from(frames).expect("frame count bounded by limits"))
-}
-
 fn decode<R: Read + Seek>(
     mut reader: hound::WavReader<R>,
-    frames: usize,
+    header: Header,
 ) -> Result<AudioBuffer, AudioError> {
-    let spec = reader.spec();
-    let len = frames * usize::from(spec.channels);
+    let len = header.channels.samples_in(header.frames);
     // Fallible: on a memory-starved device, report an error instead of
     // aborting the process.
     let mut samples = Vec::new();
@@ -191,28 +200,26 @@ fn decode<R: Read + Seek>(
     // A data chunk shorter than its header declares (for example an
     // interrupted download) makes the iterator return an error before `len`
     // samples are read.
+    let frames = header.frames.get();
     let truncated = |e: hound::Error| AudioError::InvalidAudioData {
         detail: format!("data chunk shorter than the {frames} frames its header declares: {e}"),
     };
 
-    match spec.sample_format {
-        hound::SampleFormat::Float => {
-            for (i, s) in reader.samples::<f32>().enumerate() {
-                let s = s.map_err(truncated)?;
-                // NaN/inf would permanently poison filter state downstream.
-                if !s.is_finite() {
-                    return Err(AudioError::InvalidAudioData {
-                        detail: format!("non-finite float sample ({s}) at index {i}"),
-                    });
-                }
-                samples.push(s);
+    if header.encoding.float {
+        for (i, s) in reader.samples::<f32>().enumerate() {
+            let s = s.map_err(truncated)?;
+            // NaN/inf would permanently poison filter state downstream.
+            if !s.is_finite() {
+                return Err(AudioError::InvalidAudioData {
+                    detail: format!("non-finite float sample ({s}) at index {i}"),
+                });
             }
+            samples.push(s);
         }
-        hound::SampleFormat::Int => {
-            let scale = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f32;
-            for s in reader.samples::<i32>() {
-                samples.push(s.map_err(truncated)? as f32 * scale);
-            }
+    } else {
+        let scale = 1.0 / (1u64 << (header.encoding.bits - 1)) as f32;
+        for s in reader.samples::<i32>() {
+            samples.push(s.map_err(truncated)? as f32 * scale);
         }
     }
 
@@ -222,7 +229,7 @@ fn decode<R: Read + Seek>(
         });
     }
 
-    Ok(AudioBuffer::new(samples, spec.channels, spec.sample_rate))
+    Ok(AudioBuffer::new(samples, header.channels, header.rate))
 }
 
 #[cfg(test)]
@@ -262,8 +269,8 @@ mod tests {
                 float: false
             }
         );
-        assert_eq!(b.channels(), 2);
-        assert_eq!(b.frames(), 8);
+        assert_eq!(b.channels(), Channels::Stereo);
+        assert_eq!(b.frames(), Frames::new(8));
         assert_eq!(b.samples()[0], -1.0);
         assert_eq!(b.samples()[1], 0.5);
         assert_eq!(b.samples()[2], 0.0);
@@ -365,22 +372,28 @@ mod tests {
 /// no dither. Input at the same bit depth therefore round-trips bit-exactly.
 /// Samples outside [-1.0, 1.0] (or NaN) are clamped and counted.
 ///
-/// Data goes to a temporary sibling file that [`PcmWriter::finish`] syncs
-/// and renames over the target. A failed or abandoned render never leaves a
-/// half-written WAV behind and never touches an existing file at the target.
+/// Lifecycle as a typestate: [`PcmWriter::create`] → any number of
+/// [`PcmWriter::write`] → [`PcmWriter::finish`], which consumes the writer,
+/// so nothing can be written after finishing. Data goes to a temporary
+/// sibling file. Only `finish` syncs it and renames it over the target, and
+/// dropping the writer at any earlier point deletes it ([`TempPath`]). A
+/// failed or abandoned render never leaves a half-written WAV behind and
+/// never touches an existing file at the target.
 pub(crate) struct PcmWriter {
-    writer: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>,
+    // Field order is drop order: the WAV writer closes the file before the
+    // guard deletes it.
+    writer: hound::WavWriter<BufWriter<File>>,
+    tmp: TempPath,
+    target: PathBuf,
     bits: PcmBits,
-    tmp: std::path::PathBuf,
-    target: std::path::PathBuf,
     clipped: u64,
 }
 
 impl PcmWriter {
     pub fn create(
-        target: &std::path::Path,
-        channels: u16,
-        sample_rate_hz: u32,
+        target: &Path,
+        channels: Channels,
+        rate: SampleRate,
         bits: PcmBits,
     ) -> Result<Self, AudioError> {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -388,88 +401,102 @@ impl PcmWriter {
 
         let file_name = target
             .file_name()
-            .ok_or_else(|| AudioError::OutputWriteFailed {
-                detail: format!("{}: not a file path", target.display()),
-            })?;
-        let tmp = target.with_file_name(format!(
+            .ok_or_else(|| fail(target, "not a file path", &"missing file name"))?;
+        let tmp = TempPath(Some(target.with_file_name(format!(
             ".{}.tmp-{}-{}",
             file_name.to_string_lossy(),
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        ))));
         let spec = hound::WavSpec {
-            channels,
-            sample_rate: sample_rate_hz,
+            channels: channels.as_u16(),
+            sample_rate: rate.hz(),
             bits_per_sample: bits.bits(),
             sample_format: hound::SampleFormat::Int,
         };
-        let mut this = Self {
-            writer: None,
-            bits,
+        let writer =
+            hound::WavWriter::create(tmp.path(), spec).map_err(|e| fail(target, "create", &e))?;
+        Ok(Self {
+            writer,
             tmp,
             target: target.to_owned(),
+            bits,
             clipped: 0,
-        };
-        this.writer =
-            Some(hound::WavWriter::create(&this.tmp, spec).map_err(|e| this.fail("create", &e))?);
-        Ok(this)
+        })
     }
 
     /// Appends whole interleaved frames.
     pub fn write(&mut self, samples: &[f32]) -> Result<(), AudioError> {
-        let w = self.writer.as_mut().expect("write after finish");
         for &x in samples {
             if !(-1.0..=1.0).contains(&x) {
                 self.clipped += 1;
             }
-            let result = match self.bits {
-                PcmBits::Sixteen => w.write_sample(to_i16(x)),
-                PcmBits::TwentyFour => w.write_sample(to_i24(x)),
-            };
-            if let Err(e) = result {
-                return Err(self.fail("write", &e));
+            match self.bits {
+                PcmBits::Sixteen => self.writer.write_sample(to_i16(x)),
+                PcmBits::TwentyFour => self.writer.write_sample(to_i24(x)),
             }
+            .map_err(|e| fail(&self.target, "write", &e))?;
         }
         Ok(())
     }
 
     /// Finalizes the header, syncs and moves the file into place. Returns the
     /// number of clamped samples.
-    pub fn finish(mut self) -> Result<u64, AudioError> {
-        let w = self.writer.take().expect("finish called once");
-        w.finalize().map_err(|e| self.fail("finalize", &e))?;
-        std::fs::File::open(&self.tmp)
+    pub fn finish(self) -> Result<u64, AudioError> {
+        let Self {
+            writer,
+            tmp,
+            target,
+            clipped,
+            ..
+        } = self;
+        writer
+            .finalize()
+            .map_err(|e| fail(&target, "finalize", &e))?;
+        File::open(tmp.path())
             .and_then(|f| f.sync_all())
-            .map_err(|e| self.fail("sync", &e))?;
-        std::fs::rename(&self.tmp, &self.target).map_err(|e| self.fail("rename", &e))?;
-        Ok(self.clipped)
-    }
-
-    fn fail(&self, what: &str, e: &dyn std::fmt::Display) -> AudioError {
-        AudioError::OutputWriteFailed {
-            detail: format!("{}: {what}: {e}", self.target.display()),
-        }
+            .map_err(|e| fail(&target, "sync", &e))?;
+        tmp.persist(&target)
+            .map_err(|e| fail(&target, "rename", &e))?;
+        Ok(clipped)
     }
 }
 
-impl Drop for PcmWriter {
-    /// Removes the temporary file unless `finish` moved it into place.
+fn fail(target: &Path, what: &str, e: &dyn std::fmt::Display) -> AudioError {
+    AudioError::OutputWriteFailed {
+        detail: format!("{}: {what}: {e}", target.display()),
+    }
+}
+
+/// Owns a temporary file path and deletes the file on drop, unless
+/// [`TempPath::persist`] renamed it into place. The `Option` is empty only
+/// after a successful persist.
+struct TempPath(Option<PathBuf>);
+
+impl TempPath {
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("present until persisted")
+    }
+
+    fn persist(mut self, target: &Path) -> std::io::Result<()> {
+        std::fs::rename(self.path(), target)?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for TempPath {
     fn drop(&mut self) {
-        drop(self.writer.take());
-        if self.tmp.exists() {
-            let _ = std::fs::remove_file(&self.tmp);
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
         }
     }
 }
 
 /// Writes a whole buffer. Test convenience.
 #[cfg(test)]
-pub(crate) fn write_pcm(
-    path: &std::path::Path,
-    buf: &AudioBuffer,
-    bits: PcmBits,
-) -> Result<u64, AudioError> {
-    let mut w = PcmWriter::create(path, buf.channels(), buf.sample_rate_hz(), bits)?;
+pub(crate) fn write_pcm(path: &Path, buf: &AudioBuffer, bits: PcmBits) -> Result<u64, AudioError> {
+    let mut w = PcmWriter::create(path, buf.channels(), buf.rate(), bits)?;
     w.write(buf.samples())?;
     w.finish()
 }
@@ -521,7 +548,7 @@ mod write_tests {
         let vals = [-1.0, 0.5, 1.0 / 8_388_608.0, -3.0 / 8_388_608.0];
         let mut samples = vals.to_vec();
         samples.resize(2 * 96, 0.0); // 1 ms at 96 kHz
-        let b = AudioBuffer::new(samples, 2, 96_000);
+        let b = AudioBuffer::new(samples, Channels::Stereo, SampleRate::new(96_000).unwrap());
         assert_eq!(write_pcm(&p, &b, PcmBits::TwentyFour).unwrap(), 0);
         let spec = hound::WavReader::open(&p).unwrap().spec();
         assert_eq!(
@@ -555,7 +582,7 @@ mod write_tests {
         let p = dir.path().join("o.wav");
         let mut samples = vec![0.5, -2.0, 0.25, f32::NAN];
         samples.resize(16, 0.0); // 1 ms at 8 kHz, stereo
-        let b = AudioBuffer::new(samples, 2, 8_000);
+        let b = AudioBuffer::new(samples, Channels::Stereo, SampleRate::new(8_000).unwrap());
         assert_eq!(write_pcm(&p, &b, PcmBits::Sixteen).unwrap(), 2);
         let (back, _) = read(p.to_str().unwrap()).unwrap();
         assert_eq!(&back.samples()[..4], &[0.5, -1.0, 0.25, 0.0]);
@@ -568,7 +595,13 @@ mod write_tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("o.wav");
         std::fs::write(&p, b"previous").unwrap();
-        let mut w = PcmWriter::create(&p, 1, 8_000, PcmBits::TwentyFour).unwrap();
+        let mut w = PcmWriter::create(
+            &p,
+            Channels::Mono,
+            SampleRate::new(8_000).unwrap(),
+            PcmBits::TwentyFour,
+        )
+        .unwrap();
         w.write(&[0.1, 0.2]).unwrap();
         drop(w);
         assert_eq!(std::fs::read(&p).unwrap(), b"previous");
@@ -577,7 +610,11 @@ mod write_tests {
 
     #[test]
     fn missing_directory_is_output_write_failed() {
-        let b = AudioBuffer::new(vec![0.0], 1, 8_000);
+        let b = AudioBuffer::new(
+            vec![0.0; 8],
+            Channels::Mono,
+            SampleRate::new(8_000).unwrap(),
+        );
         let err = write_pcm(
             std::path::Path::new("/no/such/dir/o.wav"),
             &b,

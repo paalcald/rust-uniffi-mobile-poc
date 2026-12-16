@@ -8,7 +8,37 @@
 //! Each channel has its own state. The state starts at zero at the first
 //! rendered frame.
 
+use crate::error::AudioError;
 use crate::limits;
+use crate::units::{Channels, SampleRate};
+
+/// A high-pass cutoff checked against one sample rate: from
+/// [`limits::HIGH_PASS_MIN_HZ`] to the lower of [`limits::HIGH_PASS_MAX_HZ`]
+/// and 0.45 × the rate. It carries that rate, so it cannot be used to filter
+/// audio at another one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Cutoff {
+    hz: f32,
+    rate: SampleRate,
+}
+
+impl Cutoff {
+    pub fn new(hz: f32, rate: SampleRate) -> Result<Self, AudioError> {
+        let max = (limits::HIGH_PASS_MAX_NYQUIST_FRACTION * rate.hz() as f32 / 2.0)
+            .min(limits::HIGH_PASS_MAX_HZ);
+        if hz.is_finite() && (limits::HIGH_PASS_MIN_HZ..=max).contains(&hz) {
+            Ok(Self { hz, rate })
+        } else {
+            Err(AudioError::InvalidFilterSettings {
+                detail: format!(
+                    "high-pass cutoff {hz} Hz outside {}–{max} Hz at {} Hz",
+                    limits::HIGH_PASS_MIN_HZ,
+                    rate.hz()
+                ),
+            })
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Coefs {
@@ -20,9 +50,9 @@ struct Coefs {
 }
 
 impl Coefs {
-    fn high_pass(cutoff_hz: f64, sample_rate_hz: f64) -> Self {
+    fn high_pass(cutoff: Cutoff) -> Self {
         let q = std::f64::consts::FRAC_1_SQRT_2;
-        let w0 = 2.0 * std::f64::consts::PI * cutoff_hz / sample_rate_hz;
+        let w0 = 2.0 * std::f64::consts::PI * f64::from(cutoff.hz) / f64::from(cutoff.rate.hz());
         let (sin, cos) = w0.sin_cos();
         let alpha = sin / (2.0 * q);
         let a0 = 1.0 + alpha;
@@ -36,41 +66,20 @@ impl Coefs {
     }
 }
 
-/// Highest accepted cutoff for a sample rate.
-pub(crate) fn max_cutoff_hz(sample_rate_hz: u32) -> f32 {
-    (limits::HIGH_PASS_MAX_NYQUIST_FRACTION * sample_rate_hz as f32 / 2.0)
-        .min(limits::HIGH_PASS_MAX_HZ)
-}
-
-/// Checks a cutoff against the documented safe range for `sample_rate_hz`.
-pub(crate) fn validate(cutoff_hz: f32, sample_rate_hz: u32) -> Result<(), String> {
-    let max = max_cutoff_hz(sample_rate_hz);
-    if cutoff_hz.is_finite() && (limits::HIGH_PASS_MIN_HZ..=max).contains(&cutoff_hz) {
-        Ok(())
-    } else {
-        Err(format!(
-            "high-pass cutoff {cutoff_hz} Hz outside {}–{max} Hz at {sample_rate_hz} Hz",
-            limits::HIGH_PASS_MIN_HZ
-        ))
-    }
-}
-
 /// Stateful filter for streaming: call [`HighPass::process`] on consecutive
 /// chunks of one stream. The output doesn't depend on how the stream is
 /// chunked.
 pub(crate) struct HighPass {
     c: Coefs,
-    channels: usize,
-    /// (z1, z2) per channel. Max 2 channels, so no heap allocation.
-    state: [(f64, f64); limits::MAX_CHANNELS as usize],
+    channels: Channels,
+    /// (z1, z2) per channel, on the stack.
+    state: [(f64, f64); Channels::MAX],
 }
 
 impl HighPass {
-    /// `cutoff_hz` must pass [`validate`].
-    pub fn new(cutoff_hz: f32, sample_rate_hz: u32, channels: usize) -> Self {
-        assert!((1..=limits::MAX_CHANNELS as usize).contains(&channels));
+    pub fn new(cutoff: Cutoff, channels: Channels) -> Self {
         Self {
-            c: Coefs::high_pass(f64::from(cutoff_hz), f64::from(sample_rate_hz)),
+            c: Coefs::high_pass(cutoff),
             channels,
             state: Default::default(),
         }
@@ -79,7 +88,7 @@ impl HighPass {
     /// Filters whole interleaved frames in place.
     pub fn process(&mut self, samples: &mut [f32]) {
         let c = self.c;
-        for frame in samples.chunks_exact_mut(self.channels) {
+        for frame in samples.chunks_exact_mut(self.channels.count()) {
             for (x, (z1, z2)) in frame.iter_mut().zip(self.state.iter_mut()) {
                 let input = f64::from(*x);
                 let y = c.b0 * input + *z1;
@@ -96,6 +105,15 @@ mod tests {
     use super::*;
     use crate::dsp::tone_magnitude;
 
+    fn cutoff(hz: f32, rate: u32) -> Result<Cutoff, AudioError> {
+        Cutoff::new(hz, SampleRate::new(rate).unwrap())
+    }
+
+    fn hp(hz: f32, rate: u32, channels: usize) -> HighPass {
+        let ch = Channels::new(channels as u16).unwrap();
+        HighPass::new(cutoff(hz, rate).unwrap(), ch)
+    }
+
     fn sine(freq: f64, rate: u32, secs: f64, channels: usize) -> Vec<f32> {
         let n = (secs * f64::from(rate)) as usize;
         (0..n)
@@ -111,7 +129,7 @@ mod tests {
     /// Gain in dB at `freq` after settling (the first 0.2 s is dropped).
     fn gain_db(freq: f64, cutoff: f32, rate: u32) -> f64 {
         let mut x = sine(freq, rate, 1.0, 1);
-        HighPass::new(cutoff, rate, 1).process(&mut x);
+        hp(cutoff, rate, 1).process(&mut x);
         let settled = &x[(rate / 5) as usize..];
         20.0 * (tone_magnitude(settled, 1, 0, freq, f64::from(rate)) / 0.5).log10()
     }
@@ -142,7 +160,7 @@ mod tests {
     #[test]
     fn removes_dc() {
         let mut x = vec![0.5f32; 48_000];
-        HighPass::new(20.0, 48_000, 1).process(&mut x);
+        hp(20.0, 48_000, 1).process(&mut x);
         assert!(x[24_000..].iter().all(|v| v.abs() < 1e-4));
     }
 
@@ -153,7 +171,7 @@ mod tests {
         let l = sine(50.0, rate, 1.0, 1);
         let r = sine(2_000.0, rate, 1.0, 1);
         let mut x: Vec<f32> = l.iter().zip(&r).flat_map(|(&a, &b)| [a, b]).collect();
-        HighPass::new(200.0, rate, 2).process(&mut x);
+        hp(200.0, rate, 2).process(&mut x);
         let settled = &x[2 * 9_600..];
         assert!(tone_magnitude(settled, 2, 0, 50.0, 48_000.0) < 0.5 * 0.07);
         assert!(tone_magnitude(settled, 2, 1, 2_000.0, 48_000.0) > 0.5 * 0.98);
@@ -170,7 +188,7 @@ mod tests {
                 if s >> 31 == 1 { 1.0 } else { -1.0 }
             })
             .collect();
-        HighPass::new(20.0, 48_000, 2).process(&mut x);
+        hp(20.0, 48_000, 2).process(&mut x);
         assert!(x.iter().all(|v| v.is_finite()));
     }
 
@@ -178,9 +196,9 @@ mod tests {
     fn chunking_does_not_change_output() {
         let x = sine(50.0, 48_000, 0.5, 2);
         let mut whole = x.clone();
-        HighPass::new(100.0, 48_000, 2).process(&mut whole);
+        hp(100.0, 48_000, 2).process(&mut whole);
         let mut chunked = x;
-        let mut hp = HighPass::new(100.0, 48_000, 2);
+        let mut hp = hp(100.0, 48_000, 2);
         for c in chunked.chunks_mut(2 * 37) {
             hp.process(c);
         }
@@ -189,19 +207,19 @@ mod tests {
 
     #[test]
     fn validation_range() {
-        assert!(validate(20.0, 48_000).is_ok());
+        assert!(cutoff(20.0, 48_000).is_ok());
         // 0.9 × Nyquist = 0.45 × rate: 19 845 Hz at 44.1 kHz.
-        assert!(validate(19_845.0, 44_100).is_ok());
-        assert!(validate(19_846.0, 44_100).is_err());
+        assert!(cutoff(19_845.0, 44_100).is_ok());
+        assert!(cutoff(19_846.0, 44_100).is_err());
         // At 48 kHz the 20 kHz cap is lower than 0.45 × rate (21.6 kHz).
-        assert!(validate(20_000.0, 48_000).is_ok());
-        assert!(validate(20_001.0, 48_000).is_err());
-        assert!(validate(3_600.0, 8_000).is_ok());
-        assert!(validate(3_601.0, 8_000).is_err());
-        assert!(validate(20_000.0, 192_000).is_ok());
-        assert!(validate(20_001.0, 192_000).is_err());
+        assert!(cutoff(20_000.0, 48_000).is_ok());
+        assert!(cutoff(20_001.0, 48_000).is_err());
+        assert!(cutoff(3_600.0, 8_000).is_ok());
+        assert!(cutoff(3_601.0, 8_000).is_err());
+        assert!(cutoff(20_000.0, 192_000).is_ok());
+        assert!(cutoff(20_001.0, 192_000).is_err());
         for bad in [0.0, 19.9, -100.0, f32::NAN, f32::INFINITY] {
-            assert!(validate(bad, 48_000).is_err(), "{bad}");
+            assert!(cutoff(bad, 48_000).is_err(), "{bad}");
         }
     }
 }

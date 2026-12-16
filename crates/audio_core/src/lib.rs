@@ -10,10 +10,11 @@ mod edit;
 mod error;
 pub mod limits;
 mod render;
+mod units;
 
 pub use api::{
     AudioTrack, HighPassSettings, NoiseGateSettings, OutputFormat, RenderInfo, TrackInfo,
-    core_version,
+    core_version, max_input_file_bytes,
 };
 pub use error::AudioError;
 

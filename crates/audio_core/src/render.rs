@@ -14,16 +14,18 @@ use std::path::Path;
 use crate::audio::buffer::AudioBuffer;
 use crate::audio::wav::{PcmBits, PcmWriter};
 use crate::dsp::{high_pass::HighPass, noise_gate::NoiseGate};
-use crate::edit::settings::EditSettings;
+use crate::edit::settings::{EditSettings, TrimRange};
 use crate::error::AudioError;
+use crate::units::{Frames, Millis};
 
-const CHUNK_FRAMES: usize = 4096;
+const CHUNK_FRAMES: Frames = Frames::new(4096);
 
 /// Facts about a rendered file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Rendered {
-    pub frames: usize,
-    pub duration_ms: u64,
+    pub frames: Frames,
+    pub duration: Millis,
+    pub bits: PcmBits,
     pub clipped_samples: u64,
 }
 
@@ -34,21 +36,18 @@ pub(crate) fn render_to_file(
     output: &Path,
     bits: PcmBits,
 ) -> Result<Rendered, AudioError> {
-    let ch = usize::from(source.channels());
-    let rate = source.sample_rate_hz();
-    let (start, end) = settings
-        .trim
-        .map_or((0, source.frames()), |t| (t.start, t.end));
-    let input = &source.samples()[start * ch..end * ch];
+    let (channels, rate) = (source.channels(), source.rate());
+    let range = settings.trim.unwrap_or_else(|| TrimRange::whole(source));
 
-    let mut high_pass = settings.high_pass_hz.map(|hz| HighPass::new(hz, rate, ch));
+    let mut high_pass = settings.high_pass.map(|c| HighPass::new(c, channels));
     let mut gate = settings
-        .noise_gate_db
-        .map(|db| NoiseGate::new(db, rate, ch));
+        .noise_gate
+        .map(|t| NoiseGate::new(t, rate, channels));
 
-    let mut writer = PcmWriter::create(output, source.channels(), rate, bits)?;
-    let mut chunk = vec![0.0f32; CHUNK_FRAMES * ch];
-    for src in input.chunks(CHUNK_FRAMES * ch) {
+    let mut writer = PcmWriter::create(output, channels, rate, bits)?;
+    let chunk_len = channels.samples_in(CHUNK_FRAMES);
+    let mut chunk = vec![0.0f32; chunk_len];
+    for src in source.samples_in(range).chunks(chunk_len) {
         let buf = &mut chunk[..src.len()];
         buf.copy_from_slice(src);
         if let Some(hp) = &mut high_pass {
@@ -61,10 +60,10 @@ pub(crate) fn render_to_file(
     }
     let clipped_samples = writer.finish()?;
 
-    let frames = end - start;
     Ok(Rendered {
-        frames,
-        duration_ms: frames as u64 * 1000 / u64::from(rate),
+        frames: range.len(),
+        duration: rate.duration_of(range.len()),
+        bits,
         clipped_samples,
     })
 }
