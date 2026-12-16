@@ -69,9 +69,9 @@ crates/audio_core/        Rust library: the only place audio logic lives
   examples/bench.rs       Benchmark (desktop or Android via adb)
   uniffi.toml             Kotlin package / Swift module names
 crates/uniffi-bindgen/    Bindgen CLI pinned to the same UniFFI version
-scripts/                  build-android.sh, build-ios.sh
-bindings/                 GENERATED (git-ignored): native libs + Kotlin/Swift sources
+scripts/build-ios.sh      iOS libraries + Swift bindings (macOS; not yet run)
 apps/android/             Kotlin/Compose demo app
+  build-logic/                  Gradle plugin `org.example.rust-uniffi`: Cargo + UniFFI as typed tasks
   app/src/main/…/UiModel.kt     Screen state machine (sealed types + pure transitions), JVM-tested
   app/src/main/…/FormInput.kt   Pure UI logic (parsing/formatting), JVM-tested
   app/src/main/…/WorkFiles.kt   The app's working files (not in cacheDir, see below)
@@ -82,14 +82,13 @@ docs/benchmarks.md        Measurements
 
 ## Prerequisites (Android)
 
-- Rust (stable) with `rustup target add aarch64-linux-android x86_64-linux-android`
-- `cargo install cargo-ndk`
+- Rust (stable, via rustup) with the Android targets:
+  `rustup target add aarch64-linux-android x86_64-linux-android`
 - Android SDK with platform `android-37.2` (`sdkmanager "platforms;android-37.2"`)
-- Android NDK r28 or newer, installed through the SDK manager. The Gradle build
-  pins `ndkVersion = 29.0.14033849` and passes it to the Rust step; change it to
-  match yours. Run outside Gradle, the script uses `$ANDROID_NDK_HOME`, falling
-  back to the newest NDK in the SDK (found via `ANDROID_HOME` or
-  `apps/android/local.properties`).
+- The Android NDK named by `ndkVersion` in `app/build.gradle.kts`
+  (`29.0.14033849`; `sdkmanager "ndk;29.0.14033849"`). Gradle uses it both to
+  link the Rust library and to strip it. No `cargo-ndk` or `ANDROID_NDK_HOME`
+  is needed.
 - Any Java 17+ runtime to start Gradle. Gradle downloads the JDK 21 compiler
   toolchain automatically (foojay resolver), so a JRE-only install is fine.
 
@@ -102,34 +101,55 @@ cargo run --release -p audio_core --example bench
 cd apps/android && ./gradlew installDebug        # Rust libs + Kotlin bindings + APK in one step
 ```
 
-Gradle's `preBuild` runs `scripts/build-android.sh`, so opening
-`apps/android` in Android Studio and pressing Run also works, even when the IDE
-was started without your shell environment (the script adds `~/.cargo/bin` to
-`PATH` itself). Pass `-PskipRust` to skip the Rust step when changing only
-Kotlin code. To build other ABIs, set `ANDROID_ABIS` for the script and keep
-`abiFilters` in `app/build.gradle.kts` in sync.
+The Android build drives everything, Rust included (see [How the Android build
+handles Rust](#how-the-android-build-handles-rust)). Opening `apps/android` in
+Android Studio and pressing Run works, even when the IDE was started without
+your shell environment. The ABIs are set once, in `rustUniffi { abis = … }`.
 
 ### Demo workflow
 
 1. **Choose WAV file**: the document picker returns a `content://` URI. The
-   app copies it into its cache and gives Rust the plain path.
+   app copies it into app-private storage, gives Rust the plain path, and
+   deletes the copy once Rust has loaded it.
 2. Duration, frame count, sample rate and channel layout are shown.
 3. Set the trim start/end in seconds, enable the high-pass filter and/or the
    noise gate, and choose the output format: *Match source* (shows the bit
    depth it resolves to), 16-bit or 24-bit.
-4. **Render preview** renders to `cache/preview/preview.wav` and shows the
+4. **Render preview** renders to the app's preview file and shows the
    render time. **Play preview** plays it with `MediaPlayer`. Changing any
    setting invalidates the preview.
-5. **Export WAV** opens a save dialog and renders through the same path. The
+5. **Export WAV** renders through the same path, then opens a save dialog. The
    exported file is byte-identical to the preview for the same settings.
 
-## How the bindings are produced
+## How the Android build handles Rust
 
-1. `cargo ndk` builds `libaudio_core.so` for each ABI into `bindings/android/jniLibs/<abi>/`.
-2. `uniffi-bindgen generate <lib> --language kotlin` reads the metadata
-   embedded in the **unstripped** build in `target/` (library mode).
-3. The app module adds both folders as source sets. Generated code never sits
-   next to handwritten code.
+A small Gradle plugin in `apps/android/build-logic/` (`org.example.rust-uniffi`)
+makes Cargo and UniFFI part of the normal Android build. It uses only AGP's
+public Variant API, with no scripts, `Exec` hooks or `preBuild` dependencies.
+For each variant it registers two typed tasks:
+
+| Task | Does | Registered with AGP as |
+|---|---|---|
+| `cargoBuild<Variant>` | `cargo build -p audio_core --target <triple>` for each ABI, linking with clang from AGP's NDK at the variant's `minSdk`. Debuggable variants use the `android-dev` Cargo profile (optimized, with debug assertions and overflow checks); the others use `release`. | generated **jniLibs** (`variant.sources.jniLibs`) |
+| `uniffiBindings<Variant>` | UniFFI's official Kotlin generator (the workspace's `uniffi-bindgen` crate) in library mode, reading the API from the built library | generated **Kotlin** sources (`variant.sources.kotlin`) |
+| `rustTest` | `cargo test --workspace --locked`, a dependency of `check` | verification task |
+
+Because the outputs are registered with `addGeneratedSourceDirectory`, AGP
+wires the task order itself, and the files land in `app/build/generated/`.
+Every task declares the Rust sources and manifests as inputs, so it is up to
+date until Rust changes. A no-op build takes about 0.5 s. A Rust change
+rebuilds the library and bindings, and Kotlin recompiles only if the
+generated API changed. The plugin also sets `ndk.abiFilters` from
+`rustUniffi.abis`, so the APK never contains an ABI without the library. It
+also turns on lint's `checkGeneratedSources`: lint skips generated code by
+default, and these bindings are where it found the unguarded API-28 call.
+
+**Why not an existing plugin?** As of December 2026, Gobley, the active
+Rust/UniFFI Gradle plugin, targets UniFFI 0.29 and AGP 8 and replaces
+UniFFI's Kotlin generator with its own fork. Mozilla's rust-android-gradle
+only builds Cargo, with no binding generation. UniFFI's own docs suggest
+hand-written Gradle tasks. The plugin here does that properly: about 200
+lines of typed tasks.
 
 The release profile uses `strip = "debuginfo"`, because full stripping removes
 the `UNIFFI_META_*` symbols that bindgen reads. AGP strips the APK copies.
@@ -171,7 +191,7 @@ The Kotlin bindings call native code through **JNA** (no handwritten JNI).
 | 3 | Channel layout | Interleaved `f32` |
 | 4 | Filters | RBJ Butterworth HPF; linked-stereo envelope gate with fixed timing |
 | 5 | Concurrency | Mutex-guarded settings, snapshot per render; apps serialize calls |
-| 6 | File ownership | Apps stage picked documents into cache and pass plain paths |
+| 6 | File ownership | Apps stage picked documents into app-private storage and pass plain paths |
 | 7 | Output format | Selectable 16/24-bit PCM WAV (default: match source), no dither |
 
 ## Testing
@@ -196,7 +216,7 @@ cd apps/android
 cargo test                 # the same Rust tests, without Gradle
 ```
 
-- `rustTest` (root project, `verification` group) runs `cargo test --workspace
+- `rustTest` (from the `rust-uniffi` plugin, `verification` group) runs `cargo test --workspace
   --locked`, and `check` depends on it. Its inputs are the Rust sources and
   manifests, so Gradle skips it as up to date when nothing in Rust changed,
   and a failing Rust test fails the build. cargo's per-test results appear in

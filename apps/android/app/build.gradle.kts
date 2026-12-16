@@ -1,16 +1,23 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+    // Builds the Rust crate and its UniFFI bindings as part of this build (build-logic/).
+    id("org.example.rust-uniffi")
 }
 
-// Rust outputs live outside the app module so generated code stays clearly
-// separate from handwritten code (see scripts/build-android.sh).
-val repoRoot = rootProject.layout.projectDirectory.dir("../..")
-val bindingsDir = repoRoot.dir("bindings/android")
+rustUniffi {
+    cargoWorkspace = rootProject.layout.projectDirectory.dir("../..")
+    crate = "audio_core"
+    bindgenCrate = "uniffi-bindgen"
+    // Also applied as ndk.abiFilters, so the APK only contains ABIs that have the library.
+    abis = listOf("arm64-v8a", "x86_64")
+    // Optimized, with debug assertions (see [profile.android-dev] in Cargo.toml).
+    debugProfile = "android-dev"
+}
 
 android {
     namespace = "org.example.audiopoc"
-    // Used only to strip native libs at packaging; keep in sync with ANDROID_NDK_HOME.
+    // The NDK used both to link the Rust library and to strip it when packaging.
     ndkVersion = "29.0.14033849"
     compileSdk {
         version = release(37) { minorApiLevel = 2 }
@@ -25,43 +32,13 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        // Must match the ABIs scripts/build-android.sh builds (ANDROID_ABIS).
-        // Without this filter, JNA's extra ABIs would make the APK install on
-        // devices where libaudio_core.so is missing.
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 
     buildFeatures { compose = true }
-
-    sourceSets {
-        getByName("main") {
-            kotlin.directories.add(bindingsDir.dir("kotlin").asFile.path)
-            jniLibs.directories.add(bindingsDir.dir("jniLibs").asFile.path)
-        }
-    }
 }
 
 // Compile with a pinned JDK, provisioned automatically when absent.
 kotlin { jvmToolchain(21) }
-
-// Build the Rust library and regenerate the Kotlin bindings before every
-// build. Cargo is incremental, so this is cheap when nothing changed.
-// Skip with -PskipRust when iterating on Kotlin only.
-val skipRust = providers.gradleProperty("skipRust").isPresent
-// The NDK pinned by `ndkVersion` above, resolved by AGP from the SDK. Passing
-// it explicitly means the build does not depend on the shell environment
-// Android Studio happened to start with. The script adds ~/.cargo/bin to PATH.
-val pinnedNdk = androidComponents.sdkComponents.ndkDirectory.orNull?.asFile
-val buildRust = tasks.register<Exec>("buildRust") {
-    group = "rust"
-    description = "Builds audio_core for Android and generates Kotlin bindings"
-    workingDir = repoRoot.asFile
-    commandLine("bash", "scripts/build-android.sh")
-    if (pinnedNdk != null && pinnedNdk.isDirectory) {
-        environment("ANDROID_NDK_HOME", pinnedNdk.path)
-    }
-}
-if (!skipRust) tasks.named("preBuild") { dependsOn(buildRust) }
 
 dependencies {
     // Runtime used by the UniFFI-generated Kotlin bindings (no handwritten JNI).

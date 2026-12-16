@@ -1,4 +1,6 @@
 pluginManagement {
+    // Our Rust/UniFFI Gradle plugin (org.example.rust-uniffi).
+    includeBuild("build-logic")
     repositories {
         google()
         mavenCentral()

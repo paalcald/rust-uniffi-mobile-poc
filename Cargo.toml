@@ -12,6 +12,13 @@ publish = false
 # releases. Bump deliberately, regenerate bindings and re-run the apps.
 uniffi = "=0.33.0"
 
+# Debuggable Android variants: optimized like release (DSP speed matches the
+# benchmarks), but with debug assertions and overflow checks kept, so bugs
+# panic (and reach Kotlin as InternalException) instead of wrapping silently.
+[profile.android-dev]
+inherits = "dev"
+opt-level = 3
+
 [profile.release]
 # Keep the symbol table: UniFFI library-mode bindgen reads its metadata from
 # `UNIFFI_META_*` symbols. Android Gradle strips the copies it packages into
