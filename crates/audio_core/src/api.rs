@@ -2,10 +2,15 @@
 //! objects, records and functions. It translates between public types and the
 //! internal Rust types.
 
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::audio::buffer::AudioBuffer;
 use crate::audio::wav;
+use crate::dsp::{high_pass, noise_gate};
+use crate::edit::settings::{self, EditSettings};
 use crate::error::AudioError;
+use crate::render;
 
 /// Version of the Rust core, so the apps can confirm which library they loaded.
 #[uniffi::export]
@@ -24,38 +29,189 @@ pub struct TrackInfo {
     pub frame_count: u64,
 }
 
-/// A single source track plus, in later milestones, its edit settings.
+/// Result of a render. The output is always 16-bit PCM WAV.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RenderInfo {
+    pub output_path: String,
+    /// Duration in whole milliseconds, rounded down.
+    pub duration_ms: u64,
+    pub sample_rate_hz: u32,
+    pub channels: u8,
+    pub frame_count: u64,
+    /// Samples outside [-1.0, 1.0] that were clamped on export. 0 means no clipping.
+    pub clipped_samples: u64,
+}
+
+/// Second-order Butterworth high-pass filter (12 dB/octave).
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct HighPassSettings {
+    /// Cutoff (-3 dB point) in Hz, from 20 Hz to the lower of 20 kHz and
+    /// 0.45 × the sample rate.
+    pub cutoff_hz: f32,
+}
+
+/// Noise gate with fixed internal timing (1 ms attack, 50 ms hold, 100 ms
+/// release, -60 dB floor, stereo-linked).
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct NoiseGateSettings {
+    /// Level in dBFS below which audio is attenuated, from -96 to 0.
+    pub threshold_db: f32,
+}
+
+/// A single source track and its edit settings.
 ///
-/// Calls are synchronous and do file I/O. Call them from a background
-/// thread (Kotlin: `Dispatchers.IO`), never from the UI thread.
+/// The decoded source is owned by Rust and never crosses the FFI boundary.
+/// Edits are non-destructive: they describe what to render, and the source
+/// file is never written to.
+///
+/// **Threading:** calls are synchronous and do file I/O and DSP, so call them
+/// from a background thread (Kotlin: `Dispatchers.IO`). Settings are guarded
+/// by a mutex. A render uses a snapshot of the settings taken when it starts,
+/// so concurrent setter calls never affect a render in progress.
 #[derive(Debug, uniffi::Object)]
 pub struct AudioTrack {
-    info: TrackInfo,
-    #[allow(dead_code)] // decoded in Milestone 2
-    source_path: String,
+    source: AudioBuffer,
+    /// Canonical path and file identity of the loaded file, used to refuse
+    /// overwriting it.
+    source_path: PathBuf,
+    source_id: Option<FileId>,
+    settings: Mutex<EditSettings>,
 }
 
 #[uniffi::export]
 impl AudioTrack {
-    /// Opens a WAV file and validates its header against the PoC limits.
-    ///
-    /// Milestone 1 reads only the header. Sample decoding comes in Milestone 2.
+    /// Opens a WAV file, validates it against the PoC limits and decodes it
+    /// into memory. The file is not touched afterwards.
     #[uniffi::constructor]
     pub fn load(path: String) -> Result<Arc<Self>, AudioError> {
-        let header = wav::read_header(&path)?;
+        let source = wav::read(&path)?;
+        let source_path = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path));
+        let source_id = file_id(Path::new(&path));
         Ok(Arc::new(Self {
-            info: TrackInfo {
-                duration_ms: header.duration_ms(),
-                sample_rate_hz: header.sample_rate_hz,
-                // Header validation guarantees 1..=2 channels.
-                channels: header.channels as u8,
-                frame_count: header.frames,
-            },
-            source_path: path,
+            source,
+            source_path,
+            source_id,
+            settings: Mutex::default(),
         }))
     }
 
     pub fn info(&self) -> TrackInfo {
-        self.info.clone()
+        TrackInfo {
+            duration_ms: self.source.duration_ms(),
+            sample_rate_hz: self.source.sample_rate_hz(),
+            // Validation guarantees 1..=2 channels.
+            channels: self.source.channels() as u8,
+            frame_count: self.source.frames() as u64,
+        }
     }
+
+    /// Selects `[start_ms, end_ms)` of the source. `end_ms` equal to
+    /// `info().duration_ms` means "to the very end", including the
+    /// sub-millisecond tail. On error the previous trim is kept.
+    pub fn set_trim(&self, start_ms: u64, end_ms: u64) -> Result<(), AudioError> {
+        let trim = settings::trim_frames(
+            start_ms,
+            end_ms,
+            self.source.sample_rate_hz(),
+            self.source.frames(),
+        )
+        .map_err(|detail| AudioError::InvalidTrimRange { detail })?;
+        self.settings().trim = Some(trim);
+        Ok(())
+    }
+
+    /// Removes the trim, so the whole track is rendered.
+    pub fn clear_trim(&self) {
+        self.settings().trim = None;
+    }
+
+    /// Enables (`Some`) or disables (`None`) the high-pass filter. On error
+    /// the previous setting is kept.
+    pub fn set_high_pass(&self, settings: Option<HighPassSettings>) -> Result<(), AudioError> {
+        if let Some(s) = settings {
+            high_pass::validate(s.cutoff_hz, self.source.sample_rate_hz())
+                .map_err(|detail| AudioError::InvalidFilterSettings { detail })?;
+        }
+        self.settings().high_pass_hz = settings.map(|s| s.cutoff_hz);
+        Ok(())
+    }
+
+    /// Enables (`Some`) or disables (`None`) the noise gate. On error the
+    /// previous setting is kept.
+    pub fn set_noise_gate(&self, settings: Option<NoiseGateSettings>) -> Result<(), AudioError> {
+        if let Some(s) = settings {
+            noise_gate::validate(s.threshold_db)
+                .map_err(|detail| AudioError::InvalidFilterSettings { detail })?;
+        }
+        self.settings().noise_gate_db = settings.map(|s| s.threshold_db);
+        Ok(())
+    }
+
+    /// Renders the current edit to a new 16-bit PCM WAV at `output_path`,
+    /// replacing any existing file there except the source itself.
+    /// The parent directory must exist.
+    pub fn render_to_file(&self, output_path: String) -> Result<RenderInfo, AudioError> {
+        let output = Path::new(&output_path);
+        if self.is_source(output) {
+            return Err(AudioError::OutputWriteFailed {
+                detail: format!("{output_path}: refusing to overwrite the source file"),
+            });
+        }
+        let snapshot = self.settings().clone();
+        let r = render::render_to_file(&self.source, &snapshot, output)?;
+        Ok(RenderInfo {
+            output_path,
+            duration_ms: r.duration_ms,
+            sample_rate_hz: self.source.sample_rate_hz(),
+            channels: self.source.channels() as u8,
+            frame_count: r.frames as u64,
+            clipped_samples: r.clipped_samples,
+        })
+    }
+}
+
+impl AudioTrack {
+    /// Settings hold plain data with no invariants that a panic could break
+    /// halfway, so a poisoned lock is safe to recover.
+    fn settings(&self) -> MutexGuard<'_, EditSettings> {
+        self.settings.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// True if `output` names the loaded source file. File identity
+    /// (device + inode) catches every spelling of the same file: symlinks,
+    /// `..`, hard links, and different case on case-insensitive filesystems.
+    /// The canonical-path comparison covers platforms without inode numbers.
+    fn is_source(&self, output: &Path) -> bool {
+        if self.source_id.is_some() && self.source_id == file_id(output) {
+            return true;
+        }
+        if let Ok(c) = std::fs::canonicalize(output) {
+            return c == self.source_path;
+        }
+        match (output.parent(), output.file_name()) {
+            (Some(dir), Some(name)) => {
+                let dir = if dir.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    dir
+                };
+                std::fs::canonicalize(dir).is_ok_and(|d| d.join(name) == self.source_path)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// (device, inode) of an existing file, following symlinks.
+type FileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_path: &Path) -> Option<FileId> {
+    None
 }

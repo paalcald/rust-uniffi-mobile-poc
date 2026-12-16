@@ -5,10 +5,15 @@
 
 mod api;
 mod audio;
+mod dsp;
+mod edit;
 mod error;
 pub mod limits;
+mod render;
 
-pub use api::{AudioTrack, TrackInfo, core_version};
+pub use api::{
+    AudioTrack, HighPassSettings, NoiseGateSettings, RenderInfo, TrackInfo, core_version,
+};
 pub use error::AudioError;
 
 uniffi::setup_scaffolding!();
