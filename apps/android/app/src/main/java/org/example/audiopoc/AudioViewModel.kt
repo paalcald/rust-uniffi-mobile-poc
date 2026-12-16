@@ -19,6 +19,7 @@ import org.example.audiocore.AudioException
 import org.example.audiocore.AudioTrack
 import org.example.audiocore.HighPassSettings
 import org.example.audiocore.NoiseGateSettings
+import org.example.audiocore.OutputFormat
 import org.example.audiocore.RenderInfo
 import org.example.audiocore.TrackInfo
 import java.io.File
@@ -35,6 +36,7 @@ data class UiState(
     val cutoffHz: String = "100",
     val gateEnabled: Boolean = false,
     val thresholdDb: String = "-45",
+    val outputFormat: OutputFormat = OutputFormat.MATCH_SOURCE,
     val busy: Boolean = false,
     /** Set only while the preview file matches the current settings. */
     val preview: RenderInfo? = null,
@@ -87,7 +89,7 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
                 fileName = name,
                 info = info,
                 trimStart = "0",
-                trimEnd = formatSeconds(info.durationMs),
+                trimEnd = FormInput.formatSeconds(info.durationMs),
                 preview = null,
             )
         }
@@ -98,10 +100,10 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
         val t = requireTrack()
         applySettings(t)
         previewFile.parentFile!!.mkdirs()
-        val (info, ms) = timed { t.renderToFile(previewFile.absolutePath) }
+        val (info, ms) = timed { t.renderToFile(previewFile.absolutePath, _state.value.outputFormat) }
         Log.i(TAG, "Preview rendered in $ms ms: $info")
         _state.update { it.copy(preview = info) }
-        "Preview ready · rendered in $ms ms" + clippedNote(info)
+        "Preview ready · " + FormInput.renderSummary(info, ms)
     }
 
     fun export(destination: Uri) = run("Exporting…") {
@@ -109,10 +111,10 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
         applySettings(t)
         exportFile.parentFile!!.mkdirs()
         try {
-            val (info, ms) = timed { t.renderToFile(exportFile.absolutePath) }
+            val (info, ms) = timed { t.renderToFile(exportFile.absolutePath, _state.value.outputFormat) }
             Staging.copyToUri(getApplication(), exportFile, destination)
             Log.i(TAG, "Exported in $ms ms: $info")
-            "Exported ${formatSeconds(info.durationMs)} s · rendered in $ms ms" + clippedNote(info)
+            "Exported " + FormInput.renderSummary(info, ms)
         } finally {
             exportFile.delete()
         }
@@ -161,8 +163,8 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
                     block() to false
                 } catch (e: AudioException) {
                     Log.w(TAG, "Rust rejected the request", e)
-                    describe(e) to true
-                } catch (e: InvalidInput) {
+                    FormInput.describe(e) to true
+                } catch (e: FormInput.Invalid) {
                     e.message.orEmpty() to true
                 } catch (e: Exception) {
                     Log.e(TAG, "Unexpected failure", e)
@@ -173,17 +175,20 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun requireTrack(): AudioTrack = track ?: throw InvalidInput("Choose a WAV file first")
+    private fun requireTrack(): AudioTrack = track ?: throw FormInput.Invalid("Choose a WAV file first")
 
     /** Pushes the form into Rust. Rust validates every value. */
     private fun applySettings(t: AudioTrack) {
         val s = _state.value
-        t.setTrim(parseMs(s.trimStart, "Trim start"), parseMs(s.trimEnd, "Trim end"))
+        t.setTrim(
+            FormInput.parseSecondsToMs(s.trimStart, "Trim start"),
+            FormInput.parseSecondsToMs(s.trimEnd, "Trim end"),
+        )
         t.setHighPass(
-            if (s.highPassEnabled) HighPassSettings(parseFloat(s.cutoffHz, "Cutoff")) else null,
+            if (s.highPassEnabled) HighPassSettings(FormInput.parseNumber(s.cutoffHz, "Cutoff")) else null,
         )
         t.setNoiseGate(
-            if (s.gateEnabled) NoiseGateSettings(parseFloat(s.thresholdDb, "Threshold")) else null,
+            if (s.gateEnabled) NoiseGateSettings(FormInput.parseNumber(s.thresholdDb, "Threshold")) else null,
         )
     }
 
@@ -201,41 +206,11 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private class InvalidInput(message: String) : Exception(message)
-
     private companion object {
-        fun parseMs(text: String, field: String): ULong {
-            val seconds = text.trim().replace(',', '.').toDoubleOrNull()
-            if (seconds == null || seconds < 0 || !seconds.isFinite()) {
-                throw InvalidInput("$field: enter a number of seconds ≥ 0")
-            }
-            return Math.round(seconds * 1000).toULong()
-        }
-
-        fun parseFloat(text: String, field: String): Float =
-            text.trim().replace(',', '.').toFloatOrNull()
-                ?: throw InvalidInput("$field: enter a number")
-
         inline fun <T> timed(block: () -> T): Pair<T, Long> {
             val start = SystemClock.elapsedRealtime()
             val result = block()
             return result to SystemClock.elapsedRealtime() - start
         }
-
-        fun clippedNote(info: RenderInfo) =
-            if (info.clippedSamples > 0u) " · ${info.clippedSamples} samples clipped" else ""
-
-        fun describe(e: AudioException): String = when (e) {
-            is AudioException.FileNotFound -> "File not found: ${e.detail}"
-            is AudioException.UnsupportedFormat -> "Unsupported format: ${e.detail}"
-            is AudioException.InvalidAudioData -> "Invalid audio data: ${e.detail}"
-            is AudioException.DurationLimitExceeded -> "Too long: ${e.detail}"
-            is AudioException.UnsupportedChannelCount -> "Unsupported channels: ${e.detail}"
-            is AudioException.InvalidTrimRange -> "Invalid trim: ${e.detail}"
-            is AudioException.InvalidFilterSettings -> "Invalid filter: ${e.detail}"
-            is AudioException.OutputWriteFailed -> "Write failed: ${e.detail}"
-        }
     }
 }
-
-fun formatSeconds(ms: ULong): String = "%.3f".format(java.util.Locale.ROOT, ms.toLong() / 1000.0)

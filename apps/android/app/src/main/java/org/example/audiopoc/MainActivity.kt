@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -23,6 +25,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,11 +33,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import org.example.audiocore.OutputFormat
 import org.example.audiocore.TrackInfo
 import org.example.audiocore.coreVersion
 
@@ -50,6 +55,18 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+/** Test tags: the stable handles UI tests use to find controls. */
+object Tags {
+    const val TRIM_START = "trimStart"
+    const val TRIM_END = "trimEnd"
+    const val HIGH_PASS = "highPassToggle"
+    const val CUTOFF = "cutoff"
+    const val GATE = "gateToggle"
+    const val THRESHOLD = "threshold"
+    const val STATUS = "status"
+    fun format(f: OutputFormat) = "format_${f.name}"
 }
 
 /** One plain screen: a control surface for the Rust API, not a design deliverable. */
@@ -83,18 +100,36 @@ private fun AudioScreen(vm: AudioViewModel = viewModel()) {
 
         Section("Trim (seconds)")
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            NumberField("Start", s.trimStart, enabled, Modifier.weight(1f)) { v -> vm.edit { it.copy(trimStart = v) } }
-            NumberField("End", s.trimEnd, enabled, Modifier.weight(1f)) { v -> vm.edit { it.copy(trimEnd = v) } }
+            NumberField("Start", s.trimStart, enabled, Tags.TRIM_START, Modifier.weight(1f)) { v ->
+                vm.edit { it.copy(trimStart = v) }
+            }
+            NumberField("End", s.trimEnd, enabled, Tags.TRIM_END, Modifier.weight(1f)) { v ->
+                vm.edit { it.copy(trimEnd = v) }
+            }
         }
 
         Section("High-pass")
-        Toggle("Enabled", s.highPassEnabled, enabled) { v -> vm.edit { it.copy(highPassEnabled = v) } }
-        NumberField("Cutoff (Hz)", s.cutoffHz, enabled && s.highPassEnabled) { v -> vm.edit { it.copy(cutoffHz = v) } }
+        Toggle("Enabled", s.highPassEnabled, enabled, Tags.HIGH_PASS) { v -> vm.edit { it.copy(highPassEnabled = v) } }
+        NumberField("Cutoff (Hz)", s.cutoffHz, enabled && s.highPassEnabled, Tags.CUTOFF) { v ->
+            vm.edit { it.copy(cutoffHz = v) }
+        }
 
         Section("Noise gate")
-        Toggle("Enabled", s.gateEnabled, enabled) { v -> vm.edit { it.copy(gateEnabled = v) } }
-        NumberField("Threshold (dBFS)", s.thresholdDb, enabled && s.gateEnabled, signed = true) { v ->
+        Toggle("Enabled", s.gateEnabled, enabled, Tags.GATE) { v -> vm.edit { it.copy(gateEnabled = v) } }
+        NumberField("Threshold (dBFS)", s.thresholdDb, enabled && s.gateEnabled, Tags.THRESHOLD, signed = true) { v ->
             vm.edit { it.copy(thresholdDb = v) }
+        }
+
+        Section("Output format")
+        Column(Modifier.selectableGroup()) {
+            OutputFormat.entries.forEach { f ->
+                Choice(
+                    label = FormInput.formatOptionLabel(f, s.info),
+                    selected = s.outputFormat == f,
+                    enabled = enabled,
+                    tag = Tags.format(f),
+                ) { vm.edit { it.copy(outputFormat = f) } }
+            }
         }
 
         HorizontalDivider()
@@ -107,7 +142,7 @@ private fun AudioScreen(vm: AudioViewModel = viewModel()) {
             modifier = Modifier.fillMaxWidth(),
         ) { Text(if (s.playing) "Stop preview" else "Play preview") }
         Button(
-            onClick = { exporter.launch(exportName(s.fileName)) },
+            onClick = { exporter.launch(FormInput.exportName(s.fileName)) },
             enabled = enabled,
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Export WAV") }
@@ -115,17 +150,16 @@ private fun AudioScreen(vm: AudioViewModel = viewModel()) {
         Text(
             "Status: ${s.status}",
             color = if (s.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.testTag(Tags.STATUS),
         )
     }
 }
 
 @Composable
 private fun TrackSummary(name: String, info: TrackInfo) {
-    val khz = info.sampleRateHz.toInt() / 1000.0
-    val layout = if (info.channels.toInt() == 1) "Mono" else "Stereo"
     Text("Track: $name")
-    Text("Duration: ${formatSeconds(info.durationMs)} s (${info.frameCount} frames)")
-    Text("Format: ${"%.1f".format(khz)} kHz · $layout")
+    Text("Duration: ${FormInput.formatSeconds(info.durationMs)} s (${info.frameCount} frames)")
+    Text("Format: ${FormInput.formatLabel(info)}")
 }
 
 @Composable
@@ -134,11 +168,12 @@ private fun Section(title: String) {
 }
 
 @Composable
-private fun Toggle(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+private fun Toggle(label: String, checked: Boolean, enabled: Boolean, tag: String, onChange: (Boolean) -> Unit) {
     // The whole row is the touch target (and one node for TalkBack).
     Row(
         Modifier
             .fillMaxWidth()
+            .testTag(tag)
             .toggleable(value = checked, enabled = enabled, role = Role.Checkbox, onValueChange = onChange),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -148,10 +183,25 @@ private fun Toggle(label: String, checked: Boolean, enabled: Boolean, onChange: 
 }
 
 @Composable
+private fun Choice(label: String, selected: Boolean, enabled: Boolean, tag: String, onSelect: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .testTag(tag)
+            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onSelect),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null, enabled = enabled)
+        Text(label, Modifier.padding(start = 12.dp))
+    }
+}
+
+@Composable
 private fun NumberField(
     label: String,
     value: String,
     enabled: Boolean,
+    tag: String,
     modifier: Modifier = Modifier,
     signed: Boolean = false,
     onChange: (String) -> Unit,
@@ -164,9 +214,6 @@ private fun NumberField(
         singleLine = true,
         // The decimal keyboard has no minus key on many IMEs, so signed fields use text.
         keyboardOptions = KeyboardOptions(keyboardType = if (signed) KeyboardType.Text else KeyboardType.Decimal),
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().testTag(tag),
     )
 }
-
-private fun exportName(source: String?): String =
-    (source?.substringBeforeLast('.') ?: "audio") + "-edited.wav"

@@ -3,7 +3,7 @@
 A small Rust audio-processing library (`audio_core`) shared by Android and iOS
 through [UniFFI](https://mozilla.github.io/uniffi-rs/). It loads one WAV
 track, trims it, applies a high-pass filter and a noise gate, and renders a
-16-bit WAV for preview and export. Playback stays in the native app.
+16- or 24-bit WAV for preview and export. Playback stays in the native app.
 
 **Prove the boundary first, then prove the processing.**
 
@@ -19,8 +19,10 @@ track, trims it, applies a high-pass filter and a noise gate, and renders a
 | 5 — Preview and demo workflow | ✅ verified on emulator | ⏳ |
 | 6 — Measurement and docs | ✅ desktop + emulator ([benchmarks](docs/benchmarks.md)) | ⏳ needs device runs |
 
-Rust: 61 tests (`cargo test`), clippy clean. The iOS side has
-`scripts/build-ios.sh` ready but not yet run (see [iOS](#ios-next-steps)).
+Tests: 72 Rust, 10 Android JVM unit tests, 12 Android instrumented tests
+(including end-to-end UI workflows), all run by `scripts/test-all.sh`
+(see [Testing](#testing)). The iOS side has `scripts/build-ios.sh` ready but
+not yet run (see [iOS](#ios-next-steps)).
 
 ## Public API (the whole UniFFI surface)
 
@@ -28,13 +30,16 @@ Rust: 61 tests (`cargo test`), clippy clean. The iOS side has
 coreVersion() -> String
 
 AudioTrack.load(path) -> AudioTrack            throws AudioError
-  .info() -> TrackInfo                         { durationMs, sampleRateHz, channels, frameCount }
+  .info() -> TrackInfo                         { durationMs, sampleRateHz, channels, frameCount,
+                                                 bitsPerSample, isFloat }
   .setTrim(startMs, endMs)                     throws InvalidTrimRange
   .clearTrim()
   .setHighPass(HighPassSettings?)              { cutoffHz }       throws InvalidFilterSettings
   .setNoiseGate(NoiseGateSettings?)            { thresholdDb }    throws InvalidFilterSettings
-  .renderToFile(outputPath) -> RenderInfo      { outputPath, durationMs, sampleRateHz,
-                                                 channels, frameCount, clippedSamples }
+  .renderToFile(outputPath, OutputFormat)       → RenderInfo { outputPath, durationMs, sampleRateHz,
+                                                 channels, frameCount, bitsPerSample, clippedSamples }
+
+OutputFormat: MatchSource | Pcm16 | Pcm24
 
 AudioError: FileNotFound | UnsupportedFormat | InvalidAudioData | DurationLimitExceeded |
             UnsupportedChannelCount | InvalidTrimRange | InvalidFilterSettings |
@@ -53,18 +58,22 @@ crates/audio_core/        Rust library: the only place audio logic lives
   src/error.rs            AudioError, the stable public error contract
   src/limits.rs           Guardrails: 60 s, mono/stereo, 8–192 kHz, 64 MiB, filter ranges
   src/audio/buffer.rs     Interleaved f32 buffer
-  src/audio/wav.rs        Decoder + streaming 16-bit writer (atomic temp+rename)
+  src/audio/wav.rs        Decoder + streaming 16/24-bit writer (atomic temp+rename)
   src/edit/settings.rs    Edit description + ms→frame trim conversion
   src/dsp/high_pass.rs    RBJ Butterworth biquad (f64 state)
   src/dsp/noise_gate.rs   Linked-stereo gate (hold, attack/release, floor)
   src/render.rs           The single render path for preview and export
-  tests/                  Integration tests through the public API (generated signals)
+  tests/                  Integration tests through the public API (generated signals),
+                          incl. workflow.rs: the complete edit→preview→export flow
   examples/bench.rs       Benchmark (desktop or Android via adb)
   uniffi.toml             Kotlin package / Swift module names
 crates/uniffi-bindgen/    Bindgen CLI pinned to the same UniFFI version
-scripts/                  build-android.sh, build-ios.sh
+scripts/                  build-android.sh, build-ios.sh, test-all.sh
 bindings/                 GENERATED (git-ignored): native libs + Kotlin/Swift sources
 apps/android/             Kotlin/Compose demo app
+  app/src/main/…/FormInput.kt   Pure UI logic (parsing/formatting), JVM-tested
+  app/src/test/                 JVM unit tests
+  app/src/androidTest/          On-device tests: bindings + UI workflows
 docs/benchmarks.md        Measurements
 ```
 
@@ -102,8 +111,9 @@ Kotlin code. To build other ABIs, set `ANDROID_ABIS` for the script and keep
 1. **Choose WAV file**: the document picker returns a `content://` URI. The
    app copies it into its cache and gives Rust the plain path.
 2. Duration, frame count, sample rate and channel layout are shown.
-3. Set the trim start/end in seconds, then enable the high-pass filter and/or
-   the noise gate.
+3. Set the trim start/end in seconds, enable the high-pass filter and/or the
+   noise gate, and choose the output format: *Match source* (shows the bit
+   depth it resolves to), 16-bit or 24-bit.
 4. **Render preview** renders to `cache/preview/preview.wav` and shows the
    render time. **Play preview** plays it with `MediaPlayer`. Changing any
    setting invalidates the preview.
@@ -132,7 +142,7 @@ The Kotlin bindings call native code through **JNA** (no handwritten JNI).
 | Order | Fixed: **trim → high-pass → noise gate → export**. Filter state starts at zero at the trim start, so earlier audio never leaks in. |
 | High-pass | 2nd-order Butterworth (RBJ cookbook, Q = 1/√2), 12 dB/oct, `f64` state per channel. Cutoff from 20 Hz to the lower of 20 kHz and 0.45 × rate. |
 | Noise gate | Threshold -96…0 dBFS. Linked-stereo peak detector (10 ms decay), 50 ms hold, 1 ms attack, 100 ms release, -60 dB floor; starts closed. A gate cannot tell noise from quiet wanted audio: it attenuates whatever is quiet. |
-| Output | 16-bit PCM WAV, `round(x × 32768)` saturated, no dither (16-bit input round-trips bit-exactly). Out-of-range samples are clamped and counted in `clippedSamples`. |
+| Output | PCM WAV at 16 or 24 bits, chosen per render: `MatchSource` gives 8/16-bit int → 16-bit and 24/32-bit int or float → 24-bit. Conversion is `round(x × 2^(bits-1))` saturated, with no dither, so input at the same depth round-trips bit-exactly, and 16 → 24-bit widening is exact. Out-of-range samples are clamped and counted in `clippedSamples`. |
 | Files | Written to a temp sibling, then fsynced and renamed, so no half-written files are left. The source is never written. Any output path that resolves to the source file (symlink, hard link, `..`, case variant) is refused. |
 | Memory | Source decoded once (≈ 22 MiB for 60 s of 48 kHz stereo). Renders stream in 4,096-frame chunks (32 KiB). Decode allocation is fallible, so running out of memory gives an error, not an abort. |
 | Threading | Calls are synchronous; call them off the UI thread. Settings are mutex-guarded, and a render uses a snapshot taken at its start. The Android app runs every call on one serial dispatcher. |
@@ -147,7 +157,24 @@ The Kotlin bindings call native code through **JNA** (no handwritten JNI).
 | 4 | Filters | RBJ Butterworth HPF; linked-stereo envelope gate with fixed timing |
 | 5 | Concurrency | Mutex-guarded settings, snapshot per render; apps serialize calls |
 | 6 | File ownership | Apps stage picked documents into cache and pass plain paths |
-| 7 | Output format | 16-bit PCM WAV, no dither |
+| 7 | Output format | Selectable 16/24-bit PCM WAV (default: match source), no dither |
+
+## Testing
+
+| Suite | Where | Runs on | What it covers |
+|---|---|---|---|
+| Rust unit | `crates/audio_core/src/**` (`#[cfg(test)]`) | desktop | Buffer, WAV decode/encode (8/16/24/32-bit, float, 16/24-bit writer), trim math, Butterworth response at 4 rates, gate timing, chunking invariance |
+| Rust integration | `crates/audio_core/tests/*.rs` | desktop | Public API: load contract, trims, filters, output formats, source protection, plus `workflow.rs`, the complete load → edit → preview → re-edit → export flow with signal checks |
+| Android JVM unit | `apps/android/app/src/test` | desktop JVM | `FormInput`: input parsing, formatting, export names, error messages |
+| Android bindings | `app/src/androidTest/…/AudioCoreBindingsTest.kt` | device/emulator | The real `.so` through the generated Kotlin: every error subclass, metadata, 24-bit bit-exact round trip, format resolution, concurrent renders, closed handles |
+| Android UI workflow | `app/src/androidTest/…/WorkflowUiTest.kt` | device/emulator | The real screen end to end: pick → configure → preview → play → export (system pickers stubbed with Espresso-Intents). Also stale-preview handling, format choice, invalid input, unsupported files |
+
+```sh
+scripts/test-all.sh                          # everything (instrumented tests need a device/emulator)
+cargo test                                   # Rust only
+cd apps/android && ./gradlew testDebugUnitTest
+cd apps/android && ./gradlew connectedDebugAndroidTest
+```
 
 ## iOS next steps
 
@@ -171,7 +198,8 @@ On a Mac with Xcode:
 - iOS app not built yet (see above).
 - Performance figures are desktop and emulator only; physical-device runs
   are still needed ([benchmarks](docs/benchmarks.md)).
-- WAV only. No resampling, dither, or 24-bit/float export.
+- WAV only. No resampling, no dither (24 → 16-bit truncates to the nearest
+  step), and no 32-bit float export.
 - Gate timing is fixed. Only the threshold is configurable.
 - 60 s / 64 MiB guardrails (in `limits.rs`) bound the in-memory design.
   Longer audio would need chunked decoding.
