@@ -223,6 +223,24 @@ class WorkflowUiTest {
         button("Export WAV").assertIsEnabled()
     }
 
+    @Test fun cancellingARenderStopsItAndRestoresTheControls() {
+        loadFile(recording())
+        // A playable preview exists first: a cancelled render must not leave it
+        // (or a late-finishing render's file) looking current.
+        button("Render preview").performClick()
+        awaitStatus("Preview ready")
+        button("Play preview").assertIsEnabled()
+        compose.runOnUiThread {
+            val vm = ViewModelProvider(compose.activity)[AudioViewModel::class.java]
+            vm.renderPreview()
+            vm.cancelOperation()
+        }
+        awaitStatus("Cancelled")
+        assertTrue("a cancelled render left a preview", !work.preview.exists())
+        button("Render preview").assertIsEnabled()
+        button("Play preview").assertIsNotEnabled()
+    }
+
     @Test fun unsupportedFileShowsRustError() {
         val threeChannels = File(dir, "surround.wav").also { TestWav.write(it, 3, 48_000, 16, IntArray(300)) }
         respondToPicker(Intent.ACTION_OPEN_DOCUMENT, threeChannels)

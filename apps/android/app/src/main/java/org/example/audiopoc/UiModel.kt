@@ -70,8 +70,17 @@ sealed interface Screen {
 sealed interface Operation {
     data object Idle : Operation
 
-    /** A Rust call or file operation is running. */
+    /** A Rust call or file operation is running and can't be stopped (loading, saving). */
     data class Running(val label: String) : Operation
+
+    /**
+     * A render is running through the async API: it reports [progress]
+     * (0..1) and can be cancelled, which stops the Rust work.
+     */
+    data class Rendering(val label: String, val progress: Float = 0f) : Operation {
+        /** Progress only moves forward, and stays within 0..1. */
+        fun advancedTo(fraction: Float): Rendering = copy(progress = fraction.coerceIn(progress, 1f))
+    }
 
     /**
      * Export was rendered and validated, and the save dialog needs to open.

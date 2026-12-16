@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -68,6 +69,8 @@ object Tags {
     const val GATE = "gateToggle"
     const val THRESHOLD = "threshold"
     const val STATUS = "status"
+    const val PROGRESS = "renderProgress"
+    const val CANCEL = "cancelRender"
     fun format(f: OutputFormat) = "format_${f.name}"
 }
 
@@ -160,6 +163,17 @@ private fun AudioScreen(vm: AudioViewModel = viewModel()) {
         ) { Text(if (editing?.preview is Preview.Playing) "Stop preview" else "Play preview") }
         Button(onClick = vm::startExport, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
             Text("Export WAV")
+        }
+
+        // Only an async render can be stopped, so only it shows progress and Cancel.
+        (s.operation as? Operation.Rendering)?.let { r ->
+            LinearProgressIndicator(
+                progress = { r.progress },
+                modifier = Modifier.fillMaxWidth().testTag(Tags.PROGRESS),
+            )
+            OutlinedButton(onClick = vm::cancelOperation, modifier = Modifier.fillMaxWidth().testTag(Tags.CANCEL)) {
+                Text("Cancel")
+            }
         }
 
         Text(

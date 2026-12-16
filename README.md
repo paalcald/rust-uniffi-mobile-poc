@@ -11,10 +11,17 @@ for preview and export. The audio domain is incidental. What matters is the
 shape: **real native work behind a small, typed API that each platform uses
 as if it were its own library.**
 
+> **You are on the `async-app` branch.** Here the demo app renders through
+> the UniFFI async API (`renderToFileAsync`, a Kotlin `suspend fun`): renders
+> and exports show a progress bar and can be cancelled, which stops the Rust
+> work. On [`master`](https://github.com/paalcald/rust-uniffi-mobile-poc) the
+> app uses the synchronous API. See [docs/concurrency.md](docs/concurrency.md)
+> for how the shapes compare.
+
 | | Status |
 |---|---|
 | Rust core (decode, trim, filters, render; sync, async and event-loop APIs) | ✅ 102 tests |
-| Android app, through generated Kotlin | ✅ complete; 19 JVM tests + 19 on-device tests, incl. end-to-end UI workflows |
+| Android app, through generated Kotlin | ✅ complete; renders via the async API; 21 JVM tests + 20 on-device tests, incl. end-to-end UI workflows |
 | Android build integration | ✅ Rust and bindings built by Gradle itself (no scripts) |
 | iOS | 🟡 Rust side and Swift bindings generate; the SwiftUI app still needs a Mac ([next steps](#ios-next-steps)) |
 
@@ -174,8 +181,8 @@ typed tasks.
 | Suite | Runs on | Covers |
 |---|---|---|
 | Rust unit + integration (102) | desktop | Decoding of every supported format, bit-exact trims at five rates, the Butterworth response at four rates, gate timing, 16/24-bit output, a full load → edit → preview → export workflow, and the async and event-loop APIs (cancellation, progress, ordering, shutdown) |
-| Android JVM unit (19) | desktop | The screen's state machine, input parsing, bounded file staging |
-| Android on-device (19) | emulator/device | The real native library through the generated Kotlin: every error type, a 24-bit bit-exact round trip, concurrent calls, and a contract test that every API shape (sync, async, event loop) renders identical bytes and cancels cleanly. Also the real UI end to end: pick → edit → preview → play → export |
+| Android JVM unit (21) | desktop | The screen's state machine (incl. render progress), input parsing, bounded file staging |
+| Android on-device (20) | emulator/device | The real native library through the generated Kotlin: every error type, a 24-bit bit-exact round trip, concurrent calls, and a contract test that every API shape (sync, async, event loop) renders identical bytes and cancels cleanly. Also the real UI end to end: pick → edit → preview → play → export, and cancelling a render |
 
 ```sh
 cd apps/android
@@ -196,7 +203,8 @@ cd apps/android && ./gradlew installDebug    # Rust + bindings + app, onto a dev
 ```
 
 Then pick any WAV file (≤ 60 s, mono or stereo), set a trim, enable the
-filters, and render, play or export.
+filters, and render, play or export. While a render runs, a progress bar and
+a Cancel button appear.
 
 ## iOS next steps
 

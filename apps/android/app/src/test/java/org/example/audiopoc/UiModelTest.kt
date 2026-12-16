@@ -60,6 +60,19 @@ class UiModelTest {
         assertFalse(ready.copy(operation = Operation.Running("x")).canPlay)
     }
 
+    @Test fun renderProgressOnlyMovesForwardWithinZeroToOne() {
+        val r = Operation.Rendering("Rendering preview…")
+        assertEquals(0.5f, r.advancedTo(0.5f).progress)
+        assertEquals(0.5f, r.advancedTo(0.5f).advancedTo(0.2f).progress)
+        assertEquals(1f, r.advancedTo(1.7f).progress)
+    }
+
+    @Test fun aRunningRenderBlocksEditingAndPlayback() {
+        val rendering = UiState(screen = editing.previewRendered(render), operation = Operation.Rendering("x"))
+        assertFalse(rendering.canEdit)
+        assertFalse(rendering.canPlay)
+    }
+
     @Test fun mapEditingIsANoOpWithoutATrack() {
         val empty = UiState()
         assertSame(empty, empty.mapEditing { it.play() })
