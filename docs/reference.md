@@ -18,7 +18,8 @@ versions.
 | Files | Written to a temp sibling, then fsynced and renamed, so no half-written files are left. The source is never written. Any output path that resolves to the source file (symlink, hard link, `..`, case variant) is refused. On Android, working files live in `noBackupFilesDir`: Android purges `cacheDir` under storage pressure, which once deleted a preview between rendering and playing it. The staged input is deleted right after load, and copying stops at `maxInputFileBytes()`. |
 | Export (Android) | Render and validate first, then open the save dialog, then copy. Invalid settings never create a document. A cancelled, failed or orphaned dialog result cleans up its document and temp file. |
 | Memory | Source decoded once (≈ 22 MiB for 60 s of 48 kHz stereo). Renders stream in 4,096-frame chunks (32 KiB). Decode allocation is fallible, so running out of memory gives an error, not an abort. |
-| Threading | Calls are synchronous; call them off the UI thread. Settings are mutex-guarded, and a render uses a snapshot taken at its start. The Android app runs every call on one serial dispatcher. |
+| Threading | Three render APIs share one implementation (see [concurrency.md](concurrency.md)). `render_to_file` is synchronous, so call it off the UI thread. `render_to_file_async` runs on a Rust thread per call. `AudioEngine` runs jobs on Rust worker threads and reports events from one dispatcher thread. Settings are mutex-guarded, and every render uses a snapshot taken at its start. The demo app uses the synchronous API on one serial dispatcher. |
+| Cancellation | A render checks for cancellation after every 4,096-frame chunk. A cancelled render deletes its temp file, keeps any existing file at the target, and returns `Cancelled`. A render already writing its last bytes completes instead. |
 
 ## Design: making wrong states unrepresentable
 
@@ -39,7 +40,7 @@ versions.
 | 2 | WAV input | See the behaviour contract above |
 | 3 | Channel layout | Interleaved `f32` |
 | 4 | Filters | RBJ Butterworth HPF; linked-stereo envelope gate with fixed timing |
-| 5 | Concurrency | Mutex-guarded settings, snapshot per render; apps serialize calls |
+| 5 | Concurrency | Mutex-guarded settings, snapshot per render. Synchronous, UniFFI async and event-loop APIs are all available and compared in [concurrency.md](concurrency.md); the demo app uses the synchronous one |
 | 6 | File ownership | Apps stage picked documents into app-private storage and pass plain paths |
 | 7 | Output format | Selectable 16/24-bit PCM WAV (default: match source), no dither |
 
@@ -47,10 +48,11 @@ versions.
 
 | Suite | Where | Runs on | What it covers |
 |---|---|---|---|
-| Rust unit | `crates/audio_core/src/**` (`#[cfg(test)]`) | desktop | Buffer, WAV decode/encode (8/16/24/32-bit, float, 16/24-bit writer), trim math, Butterworth response at 4 rates, gate timing, chunking invariance |
-| Rust integration | `crates/audio_core/tests/*.rs` | desktop | Public API: load contract, trims, filters, output formats, source protection, plus `workflow.rs`, the complete load → edit → preview → re-edit → export flow with signal checks |
+| Rust unit | `crates/audio_core/src/**` (`#[cfg(test)]`) | desktop | Buffer, WAV decode/encode (8/16/24/32-bit, float, 16/24-bit writer), trim math, Butterworth response at 4 rates, gate timing, chunking invariance, render progress and cancellation |
+| Rust integration | `crates/audio_core/tests/*.rs` | desktop | Public API: load contract, trims, filters, output formats, source protection, plus `workflow.rs`, the complete load → edit → preview → re-edit → export flow with signal checks. `async_render.rs` covers the async API (off-thread rendering, drop-to-cancel joins the render thread, throttled progress) and `engine_events.rs` the event loop (exactly one terminal event per job, queued and running cancellation, ordering, shutdown, a panicking listener) |
 | Android JVM unit | `apps/android/app/src/test` | desktop JVM | State-machine transitions (`UiModel`), bounded staging copy, `FormInput` parsing/formatting/error messages |
 | Android bindings | `app/src/androidTest/…/AudioCoreBindingsTest.kt` | device/emulator | The real `.so` through the generated Kotlin: every error subclass, metadata, 24-bit bit-exact round trip, format resolution, concurrent renders, closed handles |
+| Android API shapes | `app/src/androidTest/…/bench/StrategyContractTest.kt` | device/emulator | Every render API shape (sync, async with and without a progress listener, event loop) through the generated Kotlin: byte-identical output, concurrent use, typed errors, and real cancellation that leaves no files. `RenderStrategyBenchmark` (opt-in) compares them |
 | Android UI workflow | `app/src/androidTest/…/WorkflowUiTest.kt` | device/emulator | The real screen end to end: pick → configure → preview → play → export (system pickers stubbed with Espresso-Intents). Also stale-preview handling, format choice, invalid input, unsupported files, export validation before the save dialog, cancelled dialogs, orphaned dialog results |
 
 Gradle is the single entry point and uses the standard lifecycle tasks.

@@ -13,8 +13,8 @@ as if it were its own library.**
 
 | | Status |
 |---|---|
-| Rust core (decode, trim, filters, render) | ✅ 80 tests |
-| Android app, through generated Kotlin | ✅ complete; 19 JVM tests + 15 on-device tests, incl. end-to-end UI workflows |
+| Rust core (decode, trim, filters, render; sync, async and event-loop APIs) | ✅ 102 tests |
+| Android app, through generated Kotlin | ✅ complete; 19 JVM tests + 19 on-device tests, incl. end-to-end UI workflows |
 | Android build integration | ✅ Rust and bindings built by Gradle itself (no scripts) |
 | iOS | 🟡 Rust side and Swift bindings generate; the SwiftUI app still needs a Mac ([next steps](#ios-next-steps)) |
 
@@ -81,6 +81,25 @@ try track.setTrim(startMs: 500, endMs: 3_500)
 try track.setHighPass(settings: HighPassSettings(cutoffHz: 100))
 let result = try track.renderToFile(outputPath: outputPath, format: .matchSource)
 ```
+
+The render also comes in two non-blocking shapes, both generated from Rust
+alone:
+
+```rust
+// UniFFI async: a Kotlin `suspend fun`, a Swift `async throws` method
+pub async fn render_to_file_async(self: Arc<Self>, output_path: String, format: OutputFormat,
+    listener: Option<Box<dyn RenderProgressListener>>) -> Result<RenderInfo, AudioError>;
+
+// A Rust-owned event loop: submit jobs, cancel them, receive events through a listener
+impl AudioEngine {
+    pub fn new(listener: Arc<dyn RenderListener>, workers: u32) -> Result<Arc<Self>, EngineError>;
+    pub fn submit_render(&self, track: Arc<AudioTrack>, output_path: String, format: OutputFormat) -> Result<JobId, EngineError>;
+    pub fn cancel(&self, job: JobId) -> bool;
+}
+```
+
+[docs/concurrency.md](docs/concurrency.md) compares the three shapes:
+threading, cancellation, progress, platform differences, and measurements.
 
 Only paths, settings, metadata and results cross the boundary. Audio samples
 never do: they stay in Rust memory from decode to export.
@@ -154,9 +173,9 @@ typed tasks.
 
 | Suite | Runs on | Covers |
 |---|---|---|
-| Rust unit + integration (80) | desktop | Decoding of every supported format, bit-exact trims at five rates, the Butterworth response at four rates, gate timing, 16/24-bit output, and a full load → edit → preview → export workflow |
+| Rust unit + integration (102) | desktop | Decoding of every supported format, bit-exact trims at five rates, the Butterworth response at four rates, gate timing, 16/24-bit output, a full load → edit → preview → export workflow, and the async and event-loop APIs (cancellation, progress, ordering, shutdown) |
 | Android JVM unit (19) | desktop | The screen's state machine, input parsing, bounded file staging |
-| Android on-device (15) | emulator/device | The real native library through the generated Kotlin: every error type, a 24-bit bit-exact round trip, concurrent calls. Also the real UI end to end: pick → edit → preview → play → export |
+| Android on-device (19) | emulator/device | The real native library through the generated Kotlin: every error type, a 24-bit bit-exact round trip, concurrent calls, and a contract test that every API shape (sync, async, event loop) renders identical bytes and cancels cleanly. Also the real UI end to end: pick → edit → preview → play → export |
 
 ```sh
 cd apps/android
@@ -196,6 +215,7 @@ crates/uniffi-bindgen/    The binding generator, pinned to the same UniFFI versi
 apps/android/             Kotlin/Compose app
   build-logic/            Gradle plugin: Cargo + UniFFI as typed AGP tasks
 scripts/build-ios.sh      iOS libraries + Swift bindings (macOS)
+docs/concurrency.md       Sync vs UniFFI async vs Rust event loop: design and benchmark
 docs/reference.md         Behaviour contract, design decisions, test inventory, versions
 docs/benchmarks.md        Measurements and how to reproduce them
 ```

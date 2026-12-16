@@ -11,7 +11,8 @@ import java.io.File
  *
  * Implementations:
  * - [SyncStrategy]: blocking `renderToFile` on `Dispatchers.IO` (the baseline)
- * - `asyncStrategy()`: UniFFI async (`suspend fun`), in AsyncStrategy.kt
+ * - `asyncStrategies()`: UniFFI async (`suspend fun`), without and with a
+ *   progress listener, in AsyncStrategy.kt
  * - `engineStrategy()`: a Rust-owned worker/event loop, in EngineStrategy.kt
  */
 interface RenderStrategy : AutoCloseable {
@@ -31,4 +32,4 @@ interface RenderStrategy : AutoCloseable {
 }
 
 /** Every implemented strategy. Approaches not implemented yet return null. */
-fun allStrategies(): List<RenderStrategy> = listOfNotNull(SyncStrategy(), asyncStrategy(), engineStrategy())
+fun allStrategies(): List<RenderStrategy> = listOf(SyncStrategy()) + asyncStrategies() + listOfNotNull(engineStrategy())
