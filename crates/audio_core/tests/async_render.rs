@@ -200,20 +200,31 @@ fn dropping_the_future_stops_the_render_and_leaves_no_files() {
         assert!(fut.as_mut().poll(&mut cx).is_pending());
         wait_until("the render to start", || !temp_files(dir.path()).is_empty());
         // `fut` is dropped here, as UniFFI does when the caller cancels.
+        // The drop joins the render thread, so the checks below need no waiting.
     }
-    let dropped_at = recorder.calls.lock().unwrap().len();
+    let calls_at_drop = recorder.calls.lock().unwrap().len();
 
-    wait_until("the temp file to go", || temp_files(dir.path()).is_empty());
+    assert!(
+        temp_files(dir.path()).is_empty(),
+        "temp file still there after the drop returned"
+    );
     assert_eq!(std::fs::read(&out).unwrap(), b"previous", "target replaced");
-    let calls = recorder.calls.lock().unwrap();
-    let (done, total, _) = calls.last().cloned().unwrap_or_default();
+    let (done, total, _) = recorder
+        .calls
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap_or_default();
     assert!(
         done < total,
         "render ran to the end ({done} of {total} frames)"
     );
-    assert!(
-        calls.len() <= dropped_at + 2,
-        "kept rendering after the drop"
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(
+        recorder.calls.lock().unwrap().len(),
+        calls_at_drop,
+        "progress after the drop returned"
     );
 }
 

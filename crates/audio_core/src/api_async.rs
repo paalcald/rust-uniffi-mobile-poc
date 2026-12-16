@@ -9,10 +9,14 @@
 //! thread fills. No async runtime (tokio etc.) and no extra dependency is
 //! needed.
 //!
-//! Dropping the future (UniFFI frees it when the Kotlin coroutine or Swift
-//! task is cancelled) raises a cancel flag that the render checks after
-//! every chunk, so the render stops within one chunk and its temp file is
-//! deleted.
+//! Dropping the future (UniFFI frees it when the Kotlin coroutine is
+//! cancelled) raises a cancel flag that the render checks after every
+//! chunk, then **waits for the render thread to stop**. That wait is bounded
+//! by one chunk, or by the final fsync + rename if the render was already
+//! past its last chunk. So once a cancelled call has returned, the render
+//! touches no file any more: either it stopped and wrote nothing, or (when
+//! cancelled during its final write) it completed. A new render to the same
+//! path can't be overwritten by a "cancelled" one.
 
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
@@ -46,8 +50,10 @@ impl AudioTrack {
     ///
     /// The render runs on a Rust thread started for this call, so the
     /// awaiting coroutine or task is suspended, not blocked. Cancelling it
-    /// stops the render within one 4,096-frame chunk and leaves no file;
-    /// an existing file at `output_path` is kept.
+    /// stops the render within one 4,096-frame chunk and leaves no file (an
+    /// existing file at `output_path` is kept), unless the render was
+    /// already writing its last bytes, in which case it completes. The
+    /// cancelled call returns only after the render thread has stopped.
     #[uniffi::method(default(listener = None))]
     pub async fn render_to_file_async(
         self: Arc<Self>,
@@ -124,14 +130,28 @@ struct Request {
 }
 
 /// A started render. Dropping it (UniFFI drops the future when the foreign
-/// coroutine or task is cancelled) tells the render thread to stop and
-/// forgets the waker. After completion the flag is simply never read.
-struct Running(Arc<Shared>);
+/// coroutine is cancelled) tells the render thread to stop, forgets the
+/// waker, and joins the thread, so nothing happens to the output after the
+/// drop returns. After completion the flag is never read and the join only
+/// waits for the thread's last instructions.
+///
+/// The join blocks the dropping thread for at most one chunk plus a final
+/// write. A progress listener must therefore never block waiting for the
+/// thread that cancels the render.
+struct Running {
+    shared: Arc<Shared>,
+    thread: Option<thread::JoinHandle<()>>,
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.cancelled.store(true, Ordering::Relaxed);
-        self.0.slot().waker = None;
+        self.shared.cancelled.store(true, Ordering::Relaxed);
+        self.shared.slot().waker = None;
+        if let Some(t) = self.thread.take() {
+            // A panic on the render thread was already caught and moved into
+            // the slot, so the thread itself always ends normally.
+            let _ = t.join();
+        }
     }
 }
 
@@ -145,12 +165,16 @@ impl Future for RenderTask {
             let shared = Arc::new(Shared::default());
             // Register the waker before the thread can complete.
             shared.slot().waker = Some(cx.waker().clone());
-            if let Err(e) = spawn_render(request, &shared) {
-                return Poll::Ready(Err(e));
-            }
-            this.running = Some(Running(shared));
+            let thread = match spawn_render(request, &shared) {
+                Ok(t) => t,
+                Err(e) => return Poll::Ready(Err(e)),
+            };
+            this.running = Some(Running {
+                shared,
+                thread: Some(thread),
+            });
         }
-        let Some(Running(shared)) = &this.running else {
+        let Some(Running { shared, .. }) = &this.running else {
             // Polled after completion: a caller bug, as with any future.
             panic!("RenderTask polled after completion");
         };
@@ -175,7 +199,10 @@ impl Future for RenderTask {
 /// Starts the render on a new thread. One thread per render keeps the
 /// semantics of the sync API (renders run in parallel, none waits behind
 /// another), and its cost (tens of µs) is small next to a render.
-fn spawn_render(request: Request, shared: &Arc<Shared>) -> Result<(), AudioError> {
+fn spawn_render(
+    request: Request,
+    shared: &Arc<Shared>,
+) -> Result<thread::JoinHandle<()>, AudioError> {
     let Request {
         track,
         output_path,
@@ -203,7 +230,6 @@ fn spawn_render(request: Request, shared: &Arc<Shared>) -> Result<(), AudioError
             }));
             shared.complete(outcome);
         })
-        .map(drop)
         // No dedicated error variant fits; like any other failure before
         // the first byte, nothing was written.
         .map_err(|e| AudioError::OutputWriteFailed {

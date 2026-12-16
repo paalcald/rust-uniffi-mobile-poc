@@ -88,8 +88,14 @@ re-raised on the polling thread, so it surfaces as `InternalException` /
   `CancellationException` and free the Rust future. Dropping the future sets
   an `AtomicBool` that the render checks after every 4,096-frame chunk; the
   render then returns `Cancelled`, its temp file is deleted, and an existing
-  file at `output_path` is left untouched. The coroutine completes right
-  away; the render thread stops within one chunk.
+  file at `output_path` is left untouched. Dropping the future also **joins
+  the render thread**, so the cancelled call returns only once the render
+  has stopped: within one chunk, or after the final fsync + rename if the
+  cancel arrived while the render was writing its last bytes (it then
+  completes). After that nothing touches the output any more, so a new
+  render to the same path can't be overwritten by a cancelled one. The
+  join blocks the cancelling thread for that short time, so a progress
+  listener must never block waiting for the thread that cancels.
 - **Swift:** the UniFFI 0.33 Swift bindings await with a non-cancellable
   continuation and never free the future early, so cancelling the `Task`
   does **not** stop the render: the call runs to the end and returns
@@ -106,8 +112,8 @@ should hand values to the UI themselves (`StateFlow`, `MainActor`). Calls
 are throttled to one per whole percent reached plus a final
 `(total, total)`, so at most about 101 foreign calls per render instead of
 one per chunk (704 for 60 s of 48 kHz audio). Progress is reported before
-the cancel flag is checked, so one more call may arrive just after
-cancellation.
+the cancel flag is checked, so one more call may arrive while the
+cancellation is in progress, but none after the cancelled call has returned.
 
 ### Call sites
 
