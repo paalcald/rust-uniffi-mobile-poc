@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/audio_core", "crates/uniffi-bindgen"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Pinned on purpose: binding generation and packaging differ between UniFFI
+# releases. Bump deliberately, regenerate bindings and re-run the apps.
+uniffi = "=0.33.0"
+
+[profile.release]
+# Keep the symbol table: UniFFI library-mode bindgen reads its metadata from
+# `UNIFFI_META_*` symbols. Android Gradle strips the copies it packages into
+# the APK; the iOS build must not strip before generating bindings.
+strip = "debuginfo"
+lto = true
+codegen-units = 1
