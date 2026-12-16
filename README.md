@@ -100,6 +100,10 @@ impl AudioEngine {
 
 [docs/concurrency.md](docs/concurrency.md) compares the three shapes:
 threading, cancellation, progress, platform differences, and measurements.
+The demo app on this branch uses the synchronous API. The
+[`async-app`](https://github.com/paalcald/rust-uniffi-mobile-poc/tree/async-app)
+branch switches its renders to UniFFI async, with a progress bar and a
+Cancel button that stops the Rust work.
 
 Only paths, settings, metadata and results cross the boundary. Audio samples
 never do: they stay in Rust memory from decode to export.
