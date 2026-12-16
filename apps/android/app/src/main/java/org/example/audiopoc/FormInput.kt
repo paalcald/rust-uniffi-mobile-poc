@@ -73,5 +73,6 @@ object FormInput {
         is AudioException.InvalidTrimRange -> "Invalid trim: ${e.detail}"
         is AudioException.InvalidFilterSettings -> "Invalid filter: ${e.detail}"
         is AudioException.OutputWriteFailed -> "Write failed: ${e.detail}"
+        is AudioException.Cancelled -> "Cancelled: ${e.detail}"
     }
 }

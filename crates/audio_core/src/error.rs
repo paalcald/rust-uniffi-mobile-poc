@@ -22,6 +22,9 @@ pub enum AudioError {
     InvalidFilterSettings { detail: String },
     #[error("output write failed: {detail}")]
     OutputWriteFailed { detail: String },
+    /// The caller cancelled the operation. No output file was written.
+    #[error("cancelled: {detail}")]
+    Cancelled { detail: String },
 }
 
 impl AudioError {

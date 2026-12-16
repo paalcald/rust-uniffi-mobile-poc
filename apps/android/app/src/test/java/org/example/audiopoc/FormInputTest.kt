@@ -89,6 +89,7 @@ class FormInputTest {
             AudioException.InvalidTrimRange("d") to "Invalid trim: d",
             AudioException.InvalidFilterSettings("d") to "Invalid filter: d",
             AudioException.OutputWriteFailed("d") to "Write failed: d",
+            AudioException.Cancelled("d") to "Cancelled: d",
         )
         cases.forEach { (e, text) -> assertEquals(text, FormInput.describe(e)) }
     }

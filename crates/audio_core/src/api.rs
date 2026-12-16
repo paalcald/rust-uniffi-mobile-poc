@@ -10,7 +10,7 @@ use crate::audio::wav::{self, Encoding, PcmBits};
 use crate::dsp::{high_pass::Cutoff, noise_gate::Threshold};
 use crate::edit::settings::{EditSettings, TrimRange};
 use crate::error::AudioError;
-use crate::render;
+use crate::render::{self, Flow, OnProgress};
 use crate::units::Millis;
 
 /// Version of the Rust core, so the apps can confirm which library they loaded.
@@ -171,11 +171,25 @@ impl AudioTrack {
 
     /// Renders the current edit to a new PCM WAV in `format` at
     /// `output_path`, replacing any existing file there except the source
-    /// itself. The parent directory must exist.
+    /// itself. The parent directory must exist. Blocks until done.
     pub fn render_to_file(
         &self,
         output_path: String,
         format: OutputFormat,
+    ) -> Result<RenderInfo, AudioError> {
+        self.render_with_progress(output_path, format, &mut |_, _| Flow::Continue)
+    }
+}
+
+impl AudioTrack {
+    /// The render behind every public render API (synchronous, async or
+    /// event loop). `on_progress` runs after each chunk with (frames done,
+    /// total frames) and can cancel the render.
+    pub(crate) fn render_with_progress(
+        &self,
+        output_path: String,
+        format: OutputFormat,
+        on_progress: OnProgress<'_>,
     ) -> Result<RenderInfo, AudioError> {
         let output = Path::new(&output_path);
         if self.is_source(output) {
@@ -189,7 +203,7 @@ impl AudioTrack {
             OutputFormat::Pcm16 => PcmBits::Sixteen,
             OutputFormat::Pcm24 => PcmBits::TwentyFour,
         };
-        let r = render::render_to_file(&self.source, &snapshot, output, bits)?;
+        let r = render::render_to_file(&self.source, &snapshot, output, bits, on_progress)?;
         Ok(RenderInfo {
             output_path,
             duration_ms: r.duration.get(),
@@ -200,9 +214,7 @@ impl AudioTrack {
             clipped_samples: r.clipped_samples,
         })
     }
-}
 
-impl AudioTrack {
     /// Settings hold plain data with no invariants that a panic could break
     /// halfway, so a poisoned lock is safe to recover.
     fn settings(&self) -> MutexGuard<'_, EditSettings> {
