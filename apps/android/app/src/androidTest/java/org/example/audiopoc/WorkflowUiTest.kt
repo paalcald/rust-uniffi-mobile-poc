@@ -15,6 +15,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.test.espresso.Espresso
 import androidx.test.espresso.intent.Intents
 import androidx.test.espresso.intent.Intents.intending
 import androidx.test.espresso.intent.matcher.IntentMatchers.hasAction
@@ -60,6 +61,17 @@ class WorkflowUiTest {
     }
 
     private fun node(tag: String): SemanticsNodeInteraction = compose.onNodeWithTag(tag).performScrollTo()
+
+    /**
+     * Types into a field, then closes the soft keyboard the way a user would.
+     * An open (or still-animating) keyboard can cover the next button, so a
+     * real tap would land on the keyboard instead.
+     */
+    private fun type(tag: String, text: String) {
+        node(tag).performTextReplacement(text)
+        Espresso.closeSoftKeyboard()
+        compose.waitForIdle()
+    }
     private fun button(text: String): SemanticsNodeInteraction = compose.onNodeWithText(text).performScrollTo()
 
     private fun status(): String =
@@ -102,12 +114,12 @@ class WorkflowUiTest {
         node(Tags.format(OutputFormat.MATCH_SOURCE)).assertIsSelected()
 
         // 2. Configure trim and both filters.
-        node(Tags.TRIM_START).performTextReplacement("0.5")
-        node(Tags.TRIM_END).performTextReplacement("3.5")
+        type(Tags.TRIM_START, "0.5")
+        type(Tags.TRIM_END, "3.5")
         node(Tags.HIGH_PASS).performClick()
-        node(Tags.CUTOFF).performTextReplacement("120")
+        type(Tags.CUTOFF, "120")
         node(Tags.GATE).performClick()
-        node(Tags.THRESHOLD).performTextReplacement("-40")
+        type(Tags.THRESHOLD, "-40")
 
         // 3. Render a preview.
         button("Play preview").assertIsNotEnabled()
@@ -149,25 +161,25 @@ class WorkflowUiTest {
         assertEquals(16, TestWav.read(File(compose.activity.cacheDir, "preview/preview.wav")).bits)
 
         // Any edit makes the preview stale.
-        node(Tags.TRIM_END).performTextReplacement("2")
+        type(Tags.TRIM_END, "2")
         button("Play preview").assertIsNotEnabled()
     }
 
     @Test fun invalidInputIsReportedNotCrashing() {
         loadFile(recording())
 
-        node(Tags.TRIM_START).performTextReplacement("abc")
+        type(Tags.TRIM_START, "abc")
         button("Render preview").performClick()
         awaitStatus("Trim start: enter")
 
-        node(Tags.TRIM_START).performTextReplacement("0")
-        node(Tags.TRIM_END).performTextReplacement("99")
+        type(Tags.TRIM_START, "0")
+        type(Tags.TRIM_END, "99")
         button("Render preview").performClick()
         awaitStatus("Invalid trim: end 99000 ms is past the track end (4000 ms)")
 
-        node(Tags.TRIM_END).performTextReplacement("4")
+        type(Tags.TRIM_END, "4")
         node(Tags.HIGH_PASS).performClick()
-        node(Tags.CUTOFF).performTextReplacement("5")
+        type(Tags.CUTOFF, "5")
         button("Render preview").performClick()
         awaitStatus("Invalid filter:")
     }

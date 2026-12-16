@@ -16,7 +16,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/bindings/android"
 ABIS="${ANDROID_ABIS:-arm64-v8a x86_64}"
-MIN_API=26
+MIN_API=28  # keep in sync with minSdk in apps/android/app/build.gradle.kts
 
 PROFILE_FLAG="--release"; PROFILE_DIR="release"
 if [[ "${1:-}" == "--debug" ]]; then PROFILE_FLAG=""; PROFILE_DIR="debug"; fi

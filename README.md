@@ -20,8 +20,8 @@ track, trims it, applies a high-pass filter and a noise gate, and renders a
 | 6 — Measurement and docs | ✅ desktop + emulator ([benchmarks](docs/benchmarks.md)) | ⏳ needs device runs |
 
 Tests: 72 Rust, 10 Android JVM unit tests, 12 Android instrumented tests
-(including end-to-end UI workflows), all run by `scripts/test-all.sh`
-(see [Testing](#testing)). The iOS side has `scripts/build-ios.sh` ready but
+(including end-to-end UI workflows), all run through Gradle's standard
+`check` / `connectedCheck` (see [Testing](#testing)). The iOS side has `scripts/build-ios.sh` ready but
 not yet run (see [iOS](#ios-next-steps)).
 
 ## Public API (the whole UniFFI surface)
@@ -68,7 +68,7 @@ crates/audio_core/        Rust library: the only place audio logic lives
   examples/bench.rs       Benchmark (desktop or Android via adb)
   uniffi.toml             Kotlin package / Swift module names
 crates/uniffi-bindgen/    Bindgen CLI pinned to the same UniFFI version
-scripts/                  build-android.sh, build-ios.sh, test-all.sh
+scripts/                  build-android.sh, build-ios.sh
 bindings/                 GENERATED (git-ignored): native libs + Kotlin/Swift sources
 apps/android/             Kotlin/Compose demo app
   app/src/main/…/FormInput.kt   Pure UI logic (parsing/formatting), JVM-tested
@@ -169,12 +169,30 @@ The Kotlin bindings call native code through **JNA** (no handwritten JNI).
 | Android bindings | `app/src/androidTest/…/AudioCoreBindingsTest.kt` | device/emulator | The real `.so` through the generated Kotlin: every error subclass, metadata, 24-bit bit-exact round trip, format resolution, concurrent renders, closed handles |
 | Android UI workflow | `app/src/androidTest/…/WorkflowUiTest.kt` | device/emulator | The real screen end to end: pick → configure → preview → play → export (system pickers stubbed with Espresso-Intents). Also stale-preview handling, format choice, invalid input, unsupported files |
 
+Gradle is the single entry point and uses the standard lifecycle tasks.
+The Rust workspace is registered as a component whose tests run through
+cargo:
+
 ```sh
-scripts/test-all.sh                          # everything (instrumented tests need a device/emulator)
-cargo test                                   # Rust only
-cd apps/android && ./gradlew testDebugUnitTest
-cd apps/android && ./gradlew connectedDebugAndroidTest
+cd apps/android
+./gradlew check            # no device: Rust tests (cargo) + JVM unit tests + Android lint
+./gradlew connectedCheck   # device/emulator: bindings + UI workflow tests
+./gradlew rustTest         # just the Rust tests
+cargo test                 # the same Rust tests, without Gradle
 ```
+
+- `rustTest` (root project, `verification` group) runs `cargo test --workspace
+  --locked`, and `check` depends on it. Its inputs are the Rust sources and
+  manifests, so Gradle skips it as up to date when nothing in Rust changed,
+  and a failing Rust test fails the build. cargo's per-test results appear in
+  the console. They are not merged into Gradle's HTML test report, because
+  cargo has no JUnit output on stable Rust.
+- Lint is part of `check`. `app/lint.xml` ignores only UniFFI's runtime-guarded
+  use of `java.lang.ref.Cleaner`. Any other API-level problem in the generated
+  bindings still fails the build. That is how the unguarded
+  `reachabilityFence` call was found, and why `minSdk` is 28.
+- In Android Studio, the same tasks show up in the Gradle tool window under
+  *verification*.
 
 ## iOS next steps
 
@@ -209,7 +227,7 @@ On a Mac with Xcode:
 ## Android toolchain versions
 
 AGP 9.5.3 (built-in Kotlin) · Kotlin Compose plugin 2.5.0 · Gradle 9.9.4 ·
-compileSdk 37.2 / targetSdk 36 / minSdk 26 · Compose BOM 2026.12.00 ·
+compileSdk 37.2 / targetSdk 36 / minSdk 28 (UniFFI bindings need API 28) · Compose BOM 2026.12.00 ·
 lifecycle 2.11.1 · JNA 5.19.1 · ABIs arm64-v8a + x86_64.
 
 ## Non-goals

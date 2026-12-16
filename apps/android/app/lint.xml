@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <issue id="NewApi">
+        <!-- UniFFI's generated Kotlin uses java.lang.ref.Cleaner (API 33) only
+             after a runtime Class.forName check, and falls back to JNA's cleaner
+             on older Android. Only this guarded use is ignored: other NewApi
+             findings in the generated bindings still fail the build. -->
+        <ignore regexp="java\.lang\.ref\.Cleaner" />
+    </issue>
+</lint>

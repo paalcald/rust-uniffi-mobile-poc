@@ -15,7 +15,7 @@ deterministic noise).
 cargo run --release -p audio_core --example bench
 
 # Android (device or emulator) via adb
-cargo ndk -t arm64-v8a -P 26 build --release -p audio_core --example bench   # x86_64 for the emulator
+cargo ndk -t arm64-v8a -P 28 build --release -p audio_core --example bench   # x86_64 for the emulator
 adb push target/aarch64-linux-android/release/examples/bench /data/local/tmp/audio_bench
 adb shell 'mkdir -p /data/local/tmp/w && /data/local/tmp/audio_bench /data/local/tmp/w'
 ```

@@ -18,7 +18,9 @@ android {
 
     defaultConfig {
         applicationId = "org.example.audiopoc"
-        minSdk = 26
+        // 28: the UniFFI-generated bindings call Reference.reachabilityFence
+        // (API 28) without a version guard.
+        minSdk = 28
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
