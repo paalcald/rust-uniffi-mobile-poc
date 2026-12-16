@@ -46,8 +46,12 @@ enum class Tool { SELECT, CUT }
 /** The two ends of the clip. */
 enum class Handle { START, END }
 
-/** A finished preview render and the waveform of its output. */
-data class Rendered(val info: RenderInfo, val elapsedMs: Long, val processed: Waveform)
+/**
+ * A finished preview render and the waveform of its output. [processed] is
+ * null if reading the waveform back failed: the preview still plays, it
+ * just isn't drawn over the source.
+ */
+data class Rendered(val info: RenderInfo, val elapsedMs: Long, val processed: Waveform?)
 
 /** The preview file's relation to the current edit. */
 sealed interface Preview {
@@ -100,6 +104,9 @@ sealed interface Screen {
 
         val selectedEffects: Effects get() = effects[selected]
 
+        /** False once there are [MAX_SECTIONS] sections: Rust accepts no more. */
+        val canCut: Boolean get() = sections.size < MAX_SECTIONS
+
         fun renderSpec(): RenderSpec = RenderSpec(
             clip = clip,
             sections = sections.zip(effects).filter { (_, e) -> e.any }.map { (span, e) ->
@@ -128,6 +135,7 @@ sealed interface Screen {
                 nearest != null && abs(cuts[nearest] - ms) <= toleranceMs -> removeCut(nearest)
                 // Too close to an end of the track to leave a usable section.
                 ms <= toleranceMs || ms >= durationMs - toleranceMs -> this
+                !canCut -> this
                 else -> addCut(ms)
             }
         }
@@ -206,6 +214,9 @@ sealed interface Screen {
         companion object {
             /** The shortest clip the handles allow. Rust needs at least one frame; 10 ms keeps both handles grabbable. */
             const val MIN_CLIP_MS = 10L
+
+            /** Rust's `MAX_EFFECT_SECTIONS`; every section may carry effects. */
+            const val MAX_SECTIONS = 64
         }
     }
 }

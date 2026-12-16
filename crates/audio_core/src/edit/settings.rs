@@ -57,6 +57,15 @@ impl SourceRange {
         })
     }
 
+    /// This range extended to `end`, which must not be before its start.
+    fn until(self, end: Frames) -> Self {
+        debug_assert!(end > self.start);
+        Self {
+            start: self.start,
+            end,
+        }
+    }
+
     /// The whole of `source`. Loading guarantees at least one frame.
     pub fn whole(source: &AudioBuffer) -> Self {
         Self {
@@ -141,7 +150,22 @@ impl EffectSections {
                 w[0].range.end().get()
             )));
         }
-        Ok(Self(spans))
+        // Touching spans with the same effects are one span: a cut between
+        // them changes nothing, so it must not cost a crossfade either.
+        let mut merged: Vec<EffectSpan> = Vec::with_capacity(spans.len());
+        for s in spans {
+            match merged.last_mut() {
+                Some(last)
+                    if last.range.end() == s.range.start()
+                        && last.high_pass == s.high_pass
+                        && last.noise_gate == s.noise_gate =>
+                {
+                    last.range = last.range.until(s.range.end());
+                }
+                _ => merged.push(s),
+            }
+        }
+        Ok(Self(merged))
     }
 
     /// One validated span. The error text is the reason without its
@@ -247,7 +271,11 @@ mod tests {
     #[test]
     fn effect_sections_are_sorted_and_may_touch() {
         let b = mono(8_000, 8_000);
-        let s = EffectSections::new(&[request(500, 900), request(0, 500)], &b).unwrap();
+        let other = SectionRequest {
+            noise_gate_db: Some(-20.0),
+            ..request(500, 900)
+        };
+        let s = EffectSections::new(&[other, request(0, 500)], &b).unwrap();
         let starts: Vec<usize> = s.active().map(|s| s.range.start().get()).collect();
         assert_eq!(starts, vec![0, 4_000]);
     }

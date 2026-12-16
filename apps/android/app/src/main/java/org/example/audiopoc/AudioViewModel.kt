@@ -208,7 +208,13 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
         Log.i(TAG, "Preview rendered in $ms ms: $info")
         val buckets = (waveformBuckets.toLong() * info.durationMs.toLong() / editing.durationMs.coerceAtLeast(1))
             .coerceIn(1, Int.MAX_VALUE.toLong())
-        val processed = AudioTrack.load(previewFile.absolutePath).use { it.waveform(buckets.toUInt()) }
+        // The render succeeded; failing to read it back only loses the overlay.
+        val processed = try {
+            AudioTrack.load(previewFile.absolutePath).use { it.waveform(buckets.toUInt()) }
+        } catch (e: AudioException) {
+            Log.w(TAG, "Preview waveform unavailable", e)
+            null
+        }
         return Outcome(
             apply = { s -> s.mapEditing { it.previewRendered(Rendered(info, ms, processed)) } },
             then = if (playAfter) ::startPlayback else null,

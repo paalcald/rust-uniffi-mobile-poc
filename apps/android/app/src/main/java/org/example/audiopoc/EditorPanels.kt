@@ -123,7 +123,11 @@ fun WaveformCard(editing: Screen.Editing, operation: Operation, playheadMs: Stat
             Text(
                 when (editing.tool) {
                     Tool.SELECT -> "Tap a section to edit its effects · drag the handles to clip"
-                    Tool.CUT -> "Tap to split the track · tap a cut to remove it"
+                    Tool.CUT -> if (editing.canCut) {
+                        "Tap to split the track · tap a cut to remove it"
+                    } else {
+                        "At most ${Screen.Editing.MAX_SECTIONS} sections · tap a cut to remove it"
+                    }
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

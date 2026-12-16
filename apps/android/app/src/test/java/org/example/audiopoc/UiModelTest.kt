@@ -43,6 +43,17 @@ class UiModelTest {
         assertSame(cut, cut.tap(3_990, 20))
     }
 
+    @Test fun cuttingStopsAtTheSectionLimitThatRustAccepts() {
+        val full = editing.cutAt(*LongArray(Screen.Editing.MAX_SECTIONS - 1) { 50L * (it + 1) })
+        assertEquals(Screen.Editing.MAX_SECTIONS, full.sections.size)
+        assertFalse(full.canCut)
+        assertSame(full, full.tap(3_500, 20))
+        // Removing a cut is still allowed, and makes room again.
+        val less = full.tap(50, 20)
+        assertTrue(less.canCut)
+        assertEquals(Screen.Editing.MAX_SECTIONS - 1, less.sections.size)
+    }
+
     @Test fun selectToolSelectsTheTappedSection() {
         val cut = editing.cutAt(1_000, 3_000).withTool(Tool.SELECT)
         assertEquals(1, cut.tap(2_000, 20).selected)
