@@ -11,10 +11,22 @@ applies a high-pass filter and a noise gate to chosen sections, and renders a
 shape: **real native work behind a small, typed API that each platform uses
 as if it were its own library.**
 
+<p align="center">
+  <img src="docs/images/landscape.png" alt="The waveform editor in landscape: Select and Cut tools, five sections tagged HP or Gate, the clip handles, the playhead, and the processed waveform drawn over the source" width="100%">
+</p>
+<p align="center">
+  <img src="docs/images/sections.png" alt="Portrait: a selected section and its effects, while the preview plays" width="30%">
+  &nbsp;
+  <img src="docs/images/effects.png" alt="Portrait: high-pass and noise gate controls for one section, and the output format" width="30%">
+  &nbsp;
+  <img src="docs/images/dark.png" alt="The same edit in the dark theme" width="30%">
+</p>
+<p align="center"><sub>The Android app: every waveform, cut, effect and render goes through the Rust core.</sub></p>
+
 | | Status |
 |---|---|
-| Rust core (decode, trim, per-section filters, waveform, render; sync, async and event-loop APIs) | ✅ 122 tests |
-| Android app, through generated Kotlin | ✅ complete: Material 3 waveform editor; 31 JVM tests + 21 on-device tests, incl. end-to-end UI workflows driven by touch |
+| Rust core (decode, trim, per-section filters, waveform, render; sync, async and event-loop APIs) | ✅ 124 tests |
+| Android app, through generated Kotlin | ✅ complete: Material 3 waveform editor; 32 JVM tests + 22 on-device tests, incl. end-to-end UI workflows driven by touch |
 | Android build integration | ✅ Rust and bindings built by Gradle itself (no scripts) |
 | iOS | 🟡 Rust side and Swift bindings generate; the SwiftUI app still needs a Mac ([next steps](#ios-next-steps)) |
 
@@ -181,9 +193,9 @@ typed tasks.
 
 | Suite | Runs on | Covers |
 |---|---|---|
-| Rust unit + integration (122) | desktop | Decoding of every supported format, bit-exact trims at five rates, the Butterworth response at four rates, gate timing, effects confined to their sections with click-free edges, waveform peaks, 16/24-bit output, a full load → edit → preview → export workflow, and the async and event-loop APIs (cancellation, progress, ordering, shutdown) |
-| Android JVM unit (31) | desktop | The screen's state machine (cuts, sections, clip handles, stale preview), input parsing, bounded file staging |
-| Android on-device (21) | emulator/device | The real native library through the generated Kotlin: every error type, a 24-bit bit-exact round trip, concurrent calls, and a contract test that every API shape (sync, async, event loop) renders identical bytes and cancels cleanly. Also the real UI end to end, driven by touch: pick → cut → effect on one section → clip → play → export |
+| Rust unit + integration (124) | desktop | Decoding of every supported format, bit-exact trims at five rates, the Butterworth response at four rates, gate timing, effects confined to their sections with click-free edges, waveform peaks, 16/24-bit output, a full load → edit → preview → export workflow, and the async and event-loop APIs (cancellation, progress, ordering, shutdown) |
+| Android JVM unit (32) | desktop | The screen's state machine (cuts, sections, clip handles, stale preview), input parsing, bounded file staging |
+| Android on-device (22) | emulator/device | The real native library through the generated Kotlin: every error type, a 24-bit bit-exact round trip, concurrent calls, and a contract test that every API shape (sync, async, event loop) renders identical bytes and cancels cleanly. Also the real UI end to end, driven by touch: pick → cut → effect on one section → clip → play → export |
 
 ```sh
 cd apps/android
@@ -229,6 +241,7 @@ scripts/build-ios.sh      iOS libraries + Swift bindings (macOS)
 docs/concurrency.md       Sync vs UniFFI async vs Rust event loop: design and benchmark
 docs/reference.md         Behaviour contract, design decisions, test inventory, versions
 docs/benchmarks.md        Measurements and how to reproduce them
+docs/images/              README screenshots
 ```
 
 Versions: UniFFI 0.33.0 (pinned) · Rust stable · AGP 9.5 · Gradle 9.9 ·
