@@ -1,40 +1,76 @@
 # Rust Audio Processing PoC for Mobile
 
 A small Rust audio-processing library (`audio_core`) shared by Android and iOS
-through [UniFFI](https://mozilla.github.io/uniffi-rs/). The full plan is in
-`rust_audio_mobile_poc_plan.md` (kept outside the repo).
+through [UniFFI](https://mozilla.github.io/uniffi-rs/). It loads one WAV
+track, trims it, applies a high-pass filter and a noise gate, and renders a
+16-bit WAV for preview and export. Playback stays in the native app.
 
 **Prove the boundary first, then prove the processing.**
 
 ## Status
 
-| Milestone | State |
-|---|---|
-| 0 — Workspace and toolchain | ✅ done |
-| 1 — UniFFI vertical slice | ✅ Android · ⏳ iOS (needs a Mac) |
-| 2 — WAV load and metadata | 🟡 header validation and metadata done, sample decoding next |
-| 3–6 | not started |
+| Milestone | Android | iOS |
+|---|---|---|
+| 0 — Workspace and toolchain | ✅ | ✅ (Rust side) |
+| 1 — UniFFI vertical slice | ✅ | ⏳ Swift bindings generate; app needs a Mac |
+| 2 — WAV load and metadata | ✅ | ⏳ |
+| 3 — Trim and export | ✅ | ⏳ |
+| 4 — Filters | ✅ | ⏳ |
+| 5 — Preview and demo workflow | ✅ verified on emulator | ⏳ |
+| 6 — Measurement and docs | ✅ desktop + emulator ([benchmarks](docs/benchmarks.md)) | ⏳ needs device runs |
+
+Rust: 61 tests (`cargo test`), clippy clean. The iOS side has
+`scripts/build-ios.sh` ready but not yet run (see [iOS](#ios-next-steps)).
+
+## Public API (the whole UniFFI surface)
+
+```text
+coreVersion() -> String
+
+AudioTrack.load(path) -> AudioTrack            throws AudioError
+  .info() -> TrackInfo                         { durationMs, sampleRateHz, channels, frameCount }
+  .setTrim(startMs, endMs)                     throws InvalidTrimRange
+  .clearTrim()
+  .setHighPass(HighPassSettings?)              { cutoffHz }       throws InvalidFilterSettings
+  .setNoiseGate(NoiseGateSettings?)            { thresholdDb }    throws InvalidFilterSettings
+  .renderToFile(outputPath) -> RenderInfo      { outputPath, durationMs, sampleRateHz,
+                                                 channels, frameCount, clippedSamples }
+
+AudioError: FileNotFound | UnsupportedFormat | InvalidAudioData | DurationLimitExceeded |
+            UnsupportedChannelCount | InvalidTrimRange | InvalidFilterSettings |
+            OutputWriteFailed            (each carries a human-readable `detail`)
+```
+
+Only paths, settings, metadata and results cross the boundary. Samples never
+do. Everything else (buffers, WAV I/O, DSP, rendering) is ordinary Rust with
+no UniFFI annotations.
 
 ## Layout
 
 ```text
-crates/audio_core/      Rust library: the only place audio logic lives
-  src/api.rs            UniFFI-exported facade (AudioTrack, TrackInfo, core_version)
-  src/error.rs          AudioError, the stable public error contract
-  src/limits.rs         PoC guardrails (60 s, mono/stereo, 8–192 kHz)
-  src/audio/wav.rs      WAV header validation (internal, not exported)
-  tests/                Desktop tests using generated signals
-  uniffi.toml           Kotlin package / Swift module names
-crates/uniffi-bindgen/  Bindgen CLI pinned to the same UniFFI version
-scripts/                Build + binding-generation scripts
-bindings/               GENERATED (git-ignored): .so files and Kotlin sources
-apps/android/           Kotlin/Compose demo app
+crates/audio_core/        Rust library: the only place audio logic lives
+  src/api.rs              UniFFI facade: the only exported module
+  src/error.rs            AudioError, the stable public error contract
+  src/limits.rs           Guardrails: 60 s, mono/stereo, 8–192 kHz, 64 MiB, filter ranges
+  src/audio/buffer.rs     Interleaved f32 buffer
+  src/audio/wav.rs        Decoder + streaming 16-bit writer (atomic temp+rename)
+  src/edit/settings.rs    Edit description + ms→frame trim conversion
+  src/dsp/high_pass.rs    RBJ Butterworth biquad (f64 state)
+  src/dsp/noise_gate.rs   Linked-stereo gate (hold, attack/release, floor)
+  src/render.rs           The single render path for preview and export
+  tests/                  Integration tests through the public API (generated signals)
+  examples/bench.rs       Benchmark (desktop or Android via adb)
+  uniffi.toml             Kotlin package / Swift module names
+crates/uniffi-bindgen/    Bindgen CLI pinned to the same UniFFI version
+scripts/                  build-android.sh, build-ios.sh
+bindings/                 GENERATED (git-ignored): native libs + Kotlin/Swift sources
+apps/android/             Kotlin/Compose demo app
+docs/benchmarks.md        Measurements
 ```
 
-## Prerequisites
+## Prerequisites (Android)
 
-- Rust (stable) with Android targets:
-  `rustup target add aarch64-linux-android x86_64-linux-android`
+- Rust (stable) with `rustup target add aarch64-linux-android x86_64-linux-android`
 - `cargo install cargo-ndk`
 - Android SDK with platform `android-37.2` (`sdkmanager "platforms;android-37.2"`)
 - Android NDK r28 or newer, installed through the SDK manager. The Gradle build
@@ -48,63 +84,105 @@ apps/android/           Kotlin/Compose demo app
 ## Build and run
 
 ```sh
-# Desktop tests (no mobile tooling needed)
-cargo test
+cargo test                                       # desktop tests, no mobile tooling needed
+cargo run --release -p audio_core --example bench
 
-# Android: Rust libs + Kotlin bindings + APK, all in one step
-cd apps/android
-./gradlew installDebug           # or assembleDebug
-
-# Rust/bindings only
-scripts/build-android.sh         # release (default)
-scripts/build-android.sh --debug
-ANDROID_ABIS="arm64-v8a armeabi-v7a x86_64" scripts/build-android.sh
+cd apps/android && ./gradlew installDebug        # Rust libs + Kotlin bindings + APK in one step
 ```
 
 Gradle's `preBuild` runs `scripts/build-android.sh`, so opening
 `apps/android` in Android Studio and pressing Run also works, even when the IDE
-was started without your shell environment. The script adds `~/.cargo/bin`
-(or `$CARGO_HOME/bin`) to `PATH` itself. Pass `-PskipRust` to skip the Rust
-step when changing only Kotlin code.
+was started without your shell environment (the script adds `~/.cargo/bin` to
+`PATH` itself). Pass `-PskipRust` to skip the Rust step when changing only
+Kotlin code. To build other ABIs, set `ANDROID_ABIS` for the script and keep
+`abiFilters` in `app/build.gradle.kts` in sync.
+
+### Demo workflow
+
+1. **Choose WAV file**: the document picker returns a `content://` URI. The
+   app copies it into its cache and gives Rust the plain path.
+2. Duration, frame count, sample rate and channel layout are shown.
+3. Set the trim start/end in seconds, then enable the high-pass filter and/or
+   the noise gate.
+4. **Render preview** renders to `cache/preview/preview.wav` and shows the
+   render time. **Play preview** plays it with `MediaPlayer`. Changing any
+   setting invalidates the preview.
+5. **Export WAV** opens a save dialog and renders through the same path. The
+   exported file is byte-identical to the preview for the same settings.
 
 ## How the bindings are produced
 
-1. `cargo ndk` builds `libaudio_core.so` for each ABI into
-   `bindings/android/jniLibs/<abi>/`.
+1. `cargo ndk` builds `libaudio_core.so` for each ABI into `bindings/android/jniLibs/<abi>/`.
 2. `uniffi-bindgen generate <lib> --language kotlin` reads the metadata
-   embedded in the **unstripped** arm64 build in `target/` (library mode) and
-   writes `bindings/android/kotlin/org/example/audiocore/audio_core.kt`.
+   embedded in the **unstripped** build in `target/` (library mode).
 3. The app module adds both folders as source sets. Generated code never sits
    next to handwritten code.
 
-The release profile uses `strip = "debuginfo"` rather than `strip = true`,
-because full stripping removes the `UNIFFI_META_*` symbols that bindgen reads.
-AGP strips the copies it packages into the APK.
+The release profile uses `strip = "debuginfo"`, because full stripping removes
+the `UNIFFI_META_*` symbols that bindgen reads. AGP strips the APK copies.
+The Kotlin bindings call native code through **JNA** (no handwritten JNI).
 
-The Kotlin bindings call native code through **JNA** (`net.java.dev.jna:jna@aar`).
-There is no handwritten JNI.
+## Behaviour contract
+
+| Topic | Rule |
+|---|---|
+| Input | PCM int 8/16/24/32-bit or float 32-bit WAV (incl. WAVE_FORMAT_EXTENSIBLE), mono/stereo, 8–192 kHz, ≤ 60 s, ≤ 64 MiB decoded. Validated from the header before allocating. Truncated data, empty files and non-finite float samples → `InvalidAudioData`. |
+| Samples | Interleaved `f32`. Integers are scaled by `1/2^(bits-1)` (full-scale negative = -1.0). |
+| Time | `durationMs` is rounded **down**. Trim frames = `floor(ms × rate / 1000)` with an exclusive end; `endMs == durationMs` means "through the last frame". At least one frame is required. |
+| Order | Fixed: **trim → high-pass → noise gate → export**. Filter state starts at zero at the trim start, so earlier audio never leaks in. |
+| High-pass | 2nd-order Butterworth (RBJ cookbook, Q = 1/√2), 12 dB/oct, `f64` state per channel. Cutoff from 20 Hz to the lower of 20 kHz and 0.45 × rate. |
+| Noise gate | Threshold -96…0 dBFS. Linked-stereo peak detector (10 ms decay), 50 ms hold, 1 ms attack, 100 ms release, -60 dB floor; starts closed. A gate cannot tell noise from quiet wanted audio: it attenuates whatever is quiet. |
+| Output | 16-bit PCM WAV, `round(x × 32768)` saturated, no dither (16-bit input round-trips bit-exactly). Out-of-range samples are clamped and counted in `clippedSamples`. |
+| Files | Written to a temp sibling, then fsynced and renamed, so no half-written files are left. The source is never written. Any output path that resolves to the source file (symlink, hard link, `..`, case variant) is refused. |
+| Memory | Source decoded once (≈ 22 MiB for 60 s of 48 kHz stereo). Renders stream in 4,096-frame chunks (32 KiB). Decode allocation is fallible, so running out of memory gives an error, not an abort. |
+| Threading | Calls are synchronous; call them off the UI thread. Settings are mutex-guarded, and a render uses a snapshot taken at its start. The Android app runs every call on one serial dispatcher. |
 
 ## Decisions (plan §15)
 
 | # | Decision | Choice |
 |---|---|---|
-| 1 | UniFFI version / workflow | **0.33.0**, pinned with `=` in the workspace. Proc-macros (no UDL). Library-mode bindgen through the workspace `uniffi-bindgen` crate. |
-| 2 | WAV input | PCM int 8/16/24/32-bit, IEEE float 32-bit, mono/stereo, 8–192 kHz, ≤ 60 s. Validated from the header before decoding. Files whose data chunk is shorter than the header declares (truncated) are rejected as `InvalidAudioData`. |
-| 3 | Channel layout | Interleaved `f32` (planned for Milestone 2) |
-| 4 | Filters | RBJ cookbook biquad HPF with `f64` state. Linked-stereo envelope gate (Milestone 4). |
-| 5 | Concurrency | Calls are synchronous and blocking, so call them off the UI thread (`Dispatchers.IO`). One operation at a time per `AudioTrack`, enforced with a `Mutex` when settings arrive (Milestone 3). |
-| 6 | File ownership | Apps copy picked documents into cache storage and pass plain paths. Rust never sees `content://` URIs. |
-| 7 | Output format | 16-bit PCM WAV, clamped to [-1, 1] (Milestone 3) |
+| 1 | UniFFI version / workflow | **0.33.0**, pinned with `=`. Proc-macros (no UDL), library-mode bindgen through the workspace `uniffi-bindgen` crate. |
+| 2 | WAV input | See the behaviour contract above |
+| 3 | Channel layout | Interleaved `f32` |
+| 4 | Filters | RBJ Butterworth HPF; linked-stereo envelope gate with fixed timing |
+| 5 | Concurrency | Mutex-guarded settings, snapshot per render; apps serialize calls |
+| 6 | File ownership | Apps stage picked documents into cache and pass plain paths |
+| 7 | Output format | 16-bit PCM WAV, no dither |
 
-Time conventions: `duration_ms` rounds **down**, so it always maps to a frame
-inside the file.
+## iOS next steps
+
+On a Mac with Xcode:
+
+1. `scripts/build-ios.sh`. It builds `aarch64-apple-ios`,
+   `aarch64-apple-ios-sim` and `x86_64-apple-ios`, generates the Swift
+   bindings and creates `bindings/ios/AudioCore.xcframework`. **The script has
+   not been run yet.** It was written on Linux, where only the Swift-binding
+   generation step could be verified (it produces `AudioCore.swift`,
+   `AudioCoreFFI.h` and the modulemap). Expect small fixes on first use.
+2. Create a SwiftUI app in `apps/ios/`. Add the XCFramework and
+   `bindings/ios/Sources/AudioCore.swift` to the target.
+3. Mirror the Android screen: `UIDocumentPickerViewController` /
+   `.fileImporter` with security-scoped access to copy into the cache,
+   `AVAudioPlayer` for the preview, `.fileExporter` to export. Call the Rust
+   API from a background `Task`.
+
+## Known limitations
+
+- iOS app not built yet (see above).
+- Performance figures are desktop and emulator only; physical-device runs
+  are still needed ([benchmarks](docs/benchmarks.md)).
+- WAV only. No resampling, dither, or 24-bit/float export.
+- Gate timing is fixed. Only the threshold is configurable.
+- 60 s / 64 MiB guardrails (in `limits.rs`) bound the in-memory design.
+  Longer audio would need chunked decoding.
+- The Android export copies the rendered file into the chosen document. It
+  does not stream into the `content://` URI.
 
 ## Android toolchain versions
 
 AGP 9.5.3 (built-in Kotlin) · Kotlin Compose plugin 2.5.0 · Gradle 9.9.4 ·
 compileSdk 37.2 / targetSdk 36 / minSdk 26 · Compose BOM 2026.12.00 ·
-JNA 5.19.1 · ABIs arm64-v8a + x86_64 (keep `abiFilters` in sync with
-`ANDROID_ABIS`).
+lifecycle 2.11.1 · JNA 5.19.1 · ABIs arm64-v8a + x86_64.
 
 ## Non-goals
 
