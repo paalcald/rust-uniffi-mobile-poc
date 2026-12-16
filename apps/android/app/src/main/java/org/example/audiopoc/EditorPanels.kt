@@ -366,6 +366,8 @@ fun OutputCard(editing: Screen.Editing, enabled: Boolean, edit: Edit) {
                         onClick = { edit { it.withFormat(f) } },
                         enabled = enabled,
                         shape = SegmentedButtonDefaults.itemShape(i, OutputFormat.entries.size),
+                        // No check mark: the fill shows the choice, and the labels need the width.
+                        icon = {},
                         modifier = Modifier.testTag(Tags.format(f)),
                     ) { Text(FormInput.formatOptionLabel(f, editing.info), maxLines = 1) }
                 }
