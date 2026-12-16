@@ -1,6 +1,16 @@
 package org.example.audiopoc
 
 import android.content.ActivityNotFoundException
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.material3.FloatingActionButtonElevation
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.BoxWithConstraints
+import android.content.res.Configuration
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -140,6 +150,10 @@ private fun AudioScreen(vm: AudioViewModel = viewModel()) {
     }
 
     val editing = s.editing
+    // Landscape gives the waveform the full width for precise cuts: the
+    // transport moves into its toolbar (no bottom bar) and the panels
+    // scroll below it.
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     Scaffold(
         topBar = {
             TopAppBar(
@@ -166,11 +180,36 @@ private fun AudioScreen(vm: AudioViewModel = viewModel()) {
                 },
             )
         },
-        bottomBar = { if (editing != null) Transport(s, vm) },
+        bottomBar = { if (editing != null && !landscape) Transport(s, vm) },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         if (editing == null) {
             EmptyState(busy = s.operation != Operation.Idle, onOpen = openFile, modifier = Modifier.padding(padding))
+        } else if (landscape) {
+            BoxWithConstraints(Modifier.padding(padding).consumeWindowInsets(padding)) {
+                // The card's toolbar and padding take about 80 dp; the waveform gets the rest of the first screen.
+                val waveformHeight = (maxHeight - 96.dp).coerceAtLeast(160.dp)
+                Column(
+                    Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    WaveformCard(
+                        editing, s.operation, playhead, s.canEdit, vm::update,
+                        compact = true,
+                        waveformHeight = waveformHeight,
+                    ) {
+                        TransportActions(s, vm)
+                        Spacer(Modifier.width(8.dp))
+                        PlayButton(s, vm, elevation = FloatingActionButtonDefaults.elevation(0.dp, 0.dp, 0.dp, 0.dp))
+                    }
+                    TrackChips(editing.info)
+                    SectionCard(editing, s.canEdit, vm::update)
+                    OutputCard(editing, s.canEdit, vm::update)
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
         } else {
             Column(
                 Modifier
@@ -192,56 +231,64 @@ private fun AudioScreen(vm: AudioViewModel = viewModel()) {
 /** Play/Stop as the main action, with re-render and export beside it. */
 @Composable
 private fun Transport(s: UiState, vm: AudioViewModel) {
-    val playing = s.editing?.preview is Preview.Playing
     BottomAppBar(
-        actions = {
-            IconButton(onClick = vm::renderPreview, enabled = s.canEdit, modifier = Modifier.testTag(Tags.RENDER)) {
-                Icon(Icons.Outlined.Refresh, contentDescription = "Render preview")
-            }
-            TextButton(onClick = vm::startExport, enabled = s.canEdit, modifier = Modifier.testTag(Tags.EXPORT)) {
-                Icon(Icons.Outlined.SaveAlt, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
-                Spacer(Modifier.size(ButtonDefaults.IconSpacing))
-                Text("Export WAV")
-            }
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = { if (s.canEdit) vm.togglePlayback() },
-                containerColor = if (s.canEdit) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
-                elevation = FloatingActionButtonDefaults.bottomAppBarFabElevation(),
-                modifier = Modifier.testTag(Tags.PLAY),
-            ) {
-                if (playing) {
-                    Icon(Icons.Filled.Stop, contentDescription = "Stop preview")
-                } else {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = "Play preview")
-                }
-            }
-        },
+        actions = { TransportActions(s, vm) },
+        floatingActionButton = { PlayButton(s, vm, elevation = FloatingActionButtonDefaults.bottomAppBarFabElevation()) },
     )
 }
 
 @Composable
+private fun TransportActions(s: UiState, vm: AudioViewModel) {
+    IconButton(onClick = vm::renderPreview, enabled = s.canEdit, modifier = Modifier.testTag(Tags.RENDER)) {
+        Icon(Icons.Outlined.Refresh, contentDescription = "Render preview")
+    }
+    TextButton(onClick = vm::startExport, enabled = s.canEdit, modifier = Modifier.testTag(Tags.EXPORT)) {
+        Icon(Icons.Outlined.SaveAlt, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+        Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+        Text("Export WAV")
+    }
+}
+
+@Composable
+private fun PlayButton(s: UiState, vm: AudioViewModel, elevation: FloatingActionButtonElevation) {
+    FloatingActionButton(
+        onClick = { if (s.canEdit) vm.togglePlayback() },
+        containerColor = if (s.canEdit) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+        elevation = elevation,
+        modifier = Modifier.testTag(Tags.PLAY),
+    ) {
+        if (s.editing?.preview is Preview.Playing) {
+            Icon(Icons.Filled.Stop, contentDescription = "Stop preview")
+        } else {
+            Icon(Icons.Filled.PlayArrow, contentDescription = "Play preview")
+        }
+    }
+}
+
+@Composable
 private fun EmptyState(busy: Boolean, onOpen: () -> Unit, modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(112.dp)) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        Icons.Outlined.AudioFile,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(52.dp),
-                    )
-                }
+    val icon = @Composable {
+        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(112.dp)) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    Icons.Outlined.AudioFile,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(52.dp),
+                )
             }
+        }
+    }
+    val body = @Composable { align: Alignment.Horizontal, textAlign: TextAlign ->
+        Column(horizontalAlignment = align, verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text("No audio yet", style = MaterialTheme.typography.headlineSmall)
             Text(
                 "Open a WAV file (up to 60 s) to clip it and add effects to parts of it. " +
                     "Every edit is processed natively by the Rust core.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
+                textAlign = textAlign,
+                modifier = Modifier.widthIn(max = 480.dp),
             )
             Button(
                 onClick = onOpen,
@@ -258,6 +305,30 @@ private fun EmptyState(busy: Boolean, onOpen: () -> Unit, modifier: Modifier = M
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.outline,
             )
+        }
+    }
+    // Scrolls when the screen is too short for it; a wide screen puts the
+    // icon beside the text so the button stays on the first screen.
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val scroll = Modifier.verticalScroll(rememberScrollState()).heightIn(min = maxHeight).fillMaxWidth().padding(32.dp)
+        if (maxWidth > maxHeight) {
+            Row(
+                scroll,
+                horizontalArrangement = Arrangement.spacedBy(32.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                icon()
+                body(Alignment.Start, TextAlign.Start)
+            }
+        } else {
+            Column(
+                scroll,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+            ) {
+                icon()
+                body(Alignment.CenterHorizontally, TextAlign.Center)
+            }
         }
     }
 }
