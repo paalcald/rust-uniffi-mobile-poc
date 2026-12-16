@@ -4,6 +4,7 @@ import android.app.Application
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,38 +20,20 @@ import org.example.audiocore.AudioException
 import org.example.audiocore.AudioTrack
 import org.example.audiocore.HighPassSettings
 import org.example.audiocore.NoiseGateSettings
-import org.example.audiocore.OutputFormat
 import org.example.audiocore.RenderInfo
-import org.example.audiocore.TrackInfo
 import java.io.File
 
 private const val TAG = "AudioPoC"
 
-/** Everything the screen shows. Text fields hold raw user input. */
-data class UiState(
-    val fileName: String? = null,
-    val info: TrackInfo? = null,
-    val trimStart: String = "",
-    val trimEnd: String = "",
-    val highPassEnabled: Boolean = false,
-    val cutoffHz: String = "100",
-    val gateEnabled: Boolean = false,
-    val thresholdDb: String = "-45",
-    val outputFormat: OutputFormat = OutputFormat.MATCH_SOURCE,
-    val busy: Boolean = false,
-    /** Set only while the preview file matches the current settings. */
-    val preview: RenderInfo? = null,
-    val playing: Boolean = false,
-    val status: String = "Ready",
-    val isError: Boolean = false,
-)
-
 /**
- * Owns the Rust [AudioTrack] and the preview player.
+ * Performs the side effects of the state machine in UiModel.kt: Rust calls,
+ * files and MediaPlayer. The state transitions themselves are the pure
+ * functions there.
  *
  * All Rust calls run on [rust], a single-threaded view of the IO dispatcher,
- * so they never run concurrently and never block the UI thread. That is the
- * "one operation at a time per track" contract.
+ * so they never block the UI thread and never overlap. That is the "one
+ * operation at a time per track" contract, and [Operation] reflects it in
+ * the UI.
  */
 class AudioViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(UiState())
@@ -60,136 +43,198 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var track: AudioTrack? = null
     private var player: MediaPlayer? = null
 
-    private val cache get() = getApplication<Application>().cacheDir
-    private val previewFile get() = File(cache, "preview/preview.wav")
-    private val exportFile get() = File(cache, "export/export.wav")
+    private val files = WorkFiles(app)
+    private val previewFile get() = files.preview
+    private val exportFile get() = files.export
 
-    // ---- user edits (UI thread) ------------------------------------------
-
-    /** Applies an edit to the form. Any edit invalidates the preview. */
-    fun edit(change: (UiState) -> UiState) {
-        stopPlayback()
-        _state.update { change(it).copy(preview = null) }
+    init {
+        // A fresh ViewModel owns no track, preview or export, so files left
+        // by a previous process (for example one killed mid-export) are stale.
+        viewModelScope.launch(rust) {
+            files.staged.delete()
+            previewFile.delete()
+            exportFile.delete()
+        }
     }
 
-    // ---- actions ---------------------------------------------------------
+    // ---- form edits (UI thread) ---------------------------------------------
 
-    fun load(uri: Uri) = run("Loading…") {
+    fun edit(change: (Form) -> Form) {
+        stopPlayback()
+        _state.update { s -> s.mapEditing { it.edit(change) } }
+    }
+
+    // ---- operations ---------------------------------------------------------
+
+    fun load(uri: Uri) = runOperation("Loading…") {
         val ctx = getApplication<Application>()
         val name = runCatching { Staging.displayName(ctx, uri) }.getOrDefault("selected file")
-        val staged = Staging.stage(ctx, uri)
-        val newTrack = AudioTrack.load(staged.absolutePath)
+        // Rust decodes the whole file into memory during load, so the staged
+        // copy is only needed for the duration of this call.
+        val staged = Staging.stage(ctx, uri, files.staged)
+        val newTrack = try {
+            AudioTrack.load(staged.absolutePath)
+        } finally {
+            staged.delete()
+        }
         val info = newTrack.info()
         Log.i(TAG, "Loaded $name: $info")
         track?.close()
         track = newTrack
         previewFile.delete()
-        _state.update {
-            it.copy(
-                fileName = name,
-                info = info,
-                trimStart = "0",
-                trimEnd = FormInput.formatSeconds(info.durationMs),
-                preview = null,
-            )
-        }
-        "Loaded $name"
+        _state.update { it.copy(screen = Screen.Editing(name, info, Form.wholeTrack(info))) }
+        Outcome(Status.Info("Loaded $name"))
     }
 
-    fun renderPreview() = run("Rendering preview…") {
-        val t = requireTrack()
-        applySettings(t)
-        previewFile.parentFile!!.mkdirs()
-        val (info, ms) = timed { t.renderToFile(previewFile.absolutePath, _state.value.outputFormat) }
+    fun renderPreview() = runOperation("Rendering preview…") {
+        val (info, ms) = render(previewFile)
         Log.i(TAG, "Preview rendered in $ms ms: $info")
-        _state.update { it.copy(preview = info) }
-        "Preview ready · " + FormInput.renderSummary(info, ms)
+        _state.update { s -> s.mapEditing { it.previewRendered(info) } }
+        Outcome(Status.Info("Preview ready · " + FormInput.renderSummary(info, ms)))
     }
 
-    fun export(destination: Uri) = run("Exporting…") {
-        val t = requireTrack()
-        applySettings(t)
-        exportFile.parentFile!!.mkdirs()
-        try {
-            val (info, ms) = timed { t.renderToFile(exportFile.absolutePath, _state.value.outputFormat) }
-            Staging.copyToUri(getApplication(), exportFile, destination)
-            Log.i(TAG, "Exported in $ms ms: $info")
-            "Exported " + FormInput.renderSummary(info, ms)
-        } finally {
-            exportFile.delete()
+    /**
+     * Export, step 1: render and validate *before* asking for a destination,
+     * so invalid settings never leave an empty document behind. On success
+     * the state becomes [Operation.ExportReady] and the UI opens the save dialog.
+     */
+    fun startExport() = runOperation("Rendering export…") {
+        val name = FormInput.exportName(_state.value.editing?.fileName)
+        val (info, ms) = render(exportFile)
+        Outcome(Status.Info("Rendered in $ms ms · choose where to save"), Operation.ExportReady(name, info))
+    }
+
+    /** Export, step 2: the UI has opened the save dialog. */
+    fun exportDialogOpened() {
+        _state.update { s ->
+            val ready = s.operation as? Operation.ExportReady ?: return@update s
+            s.copy(operation = Operation.ExportDialogOpen(ready.render))
         }
+    }
+
+    /** Export, step 2 failed: the save dialog couldn't be shown (e.g. no document provider). */
+    fun exportDialogFailed(reason: String) {
+        if (_state.value.operation !is Operation.ExportReady) return
+        exportFile.delete()
+        _state.update { it.copy(operation = Operation.Idle, status = Status.Error("Can't open the save dialog: $reason")) }
+    }
+
+    /** Export, step 3a: the user chose a destination. */
+    fun finishExport(destination: Uri) {
+        val open = _state.value.operation as? Operation.ExportDialogOpen
+        if (open == null) {
+            // No export is pending here, e.g. the process was killed while the
+            // dialog was open, and this is a new ViewModel. The picker already
+            // created the document, so remove it rather than leave it empty.
+            val ctx = getApplication<Application>()
+            runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, destination) }
+            _state.update { it.copy(status = Status.Error("Export was interrupted. Please export again.")) }
+            return
+        }
+        runOperation("Saving…", from = open) {
+            val ctx = getApplication<Application>()
+            try {
+                Staging.copyToUri(ctx, exportFile, destination)
+            } catch (e: Exception) {
+                // The picker already created the document: don't leave it empty.
+                runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, destination) }
+                throw e
+            } finally {
+                exportFile.delete()
+            }
+            Outcome(Status.Info("Exported " + FormInput.renderSummary(open.render, elapsedMs = null)))
+        }
+    }
+
+    /** Export, step 3b: the user dismissed the save dialog. */
+    fun cancelExport() {
+        if (_state.value.operation !is Operation.ExportDialogOpen) return
+        exportFile.delete()
+        _state.update { it.copy(operation = Operation.Idle, status = Status.Info("Export cancelled")) }
     }
 
     fun togglePlayback() {
-        if (_state.value.playing) {
-            stopPlayback()
-            return
+        val editing = _state.value.editing ?: return
+        when (editing.preview) {
+            is Preview.Playing -> stopPlayback()
+            is Preview.Ready -> startPlayback()
+            Preview.None -> Unit
         }
-        if (_state.value.preview == null) return
+    }
+
+    // ---- internals ------------------------------------------------------------
+
+    /** The result of an operation: the status to show and the operation that follows. */
+    private data class Outcome(val status: Status, val next: Operation = Operation.Idle)
+
+    private fun startPlayback() {
         try {
             player = MediaPlayer().apply {
                 setDataSource(previewFile.absolutePath)
                 setOnCompletionListener {
                     stopPlayback()
-                    _state.update { it.copy(status = "Preview finished") }
+                    _state.update { it.copy(status = Status.Info("Preview finished")) }
                 }
                 prepare()
                 start()
             }
-            _state.update { it.copy(playing = true, status = "Playing preview", isError = false) }
+            _state.update { s -> s.mapEditing { it.play() }.copy(status = Status.Info("Playing preview")) }
         } catch (e: Exception) {
             Log.e(TAG, "Playback failed", e)
             stopPlayback()
-            _state.update { it.copy(status = "Playback failed: ${e.message}", isError = true) }
+            _state.update { it.copy(status = Status.Error("Playback failed: ${e.message}")) }
         }
     }
-
-    // ---- internals -------------------------------------------------------
 
     private fun stopPlayback() {
         player?.release()
         player = null
-        _state.update { it.copy(playing = false) }
+        _state.update { s -> s.mapEditing { it.stop() } }
     }
 
-    /** Runs [block] on the Rust dispatcher and reports its result as the status. */
-    private fun run(progress: String, block: suspend () -> String) {
-        if (_state.value.busy) return
+    /** Pushes the form into Rust (which validates it) and renders to [file]. */
+    private fun render(file: File): Pair<RenderInfo, Long> {
+        val editing = _state.value.editing ?: throw FormInput.Invalid("Choose a WAV file first")
+        val t = track ?: throw FormInput.Invalid("Choose a WAV file first")
+        val f = editing.form
+        t.setTrim(
+            FormInput.parseSecondsToMs(f.trimStart, "Trim start"),
+            FormInput.parseSecondsToMs(f.trimEnd, "Trim end"),
+        )
+        t.setHighPass(if (f.highPassEnabled) HighPassSettings(FormInput.parseNumber(f.cutoffHz, "Cutoff")) else null)
+        t.setNoiseGate(if (f.gateEnabled) NoiseGateSettings(FormInput.parseNumber(f.thresholdDb, "Threshold")) else null)
+        file.parentFile!!.mkdirs()
+        val start = SystemClock.elapsedRealtime()
+        val info = t.renderToFile(file.absolutePath, f.outputFormat)
+        return info to SystemClock.elapsedRealtime() - start
+    }
+
+    /**
+     * Moves [from] → [Operation.Running] → the [Outcome]'s next operation,
+     * running [block] on the Rust dispatcher. Ignored unless the current
+     * operation is [from], so operations never overlap. Any failure ends in
+     * [Operation.Idle] with an error status.
+     */
+    private fun runOperation(label: String, from: Operation = Operation.Idle, block: suspend () -> Outcome) {
+        if (_state.value.operation != from) return
         stopPlayback()
-        _state.update { it.copy(busy = true, status = progress, isError = false) }
+        _state.update { it.copy(operation = Operation.Running(label), status = Status.Info(label)) }
         viewModelScope.launch {
-            val (message, isError) = withContext(rust) {
+            val outcome = withContext(rust) {
                 try {
-                    block() to false
+                    block()
                 } catch (e: AudioException) {
                     Log.w(TAG, "Rust rejected the request", e)
-                    FormInput.describe(e) to true
+                    Outcome(Status.Error(FormInput.describe(e)))
                 } catch (e: FormInput.Invalid) {
-                    e.message.orEmpty() to true
+                    Outcome(Status.Error(e.message.orEmpty()))
                 } catch (e: Exception) {
                     Log.e(TAG, "Unexpected failure", e)
-                    "Failed: ${e.message ?: e.javaClass.simpleName}" to true
+                    Outcome(Status.Error("Failed: ${e.message ?: e.javaClass.simpleName}"))
                 }
             }
-            _state.update { it.copy(busy = false, status = message, isError = isError) }
+            _state.update { it.copy(operation = outcome.next, status = outcome.status) }
         }
-    }
-
-    private fun requireTrack(): AudioTrack = track ?: throw FormInput.Invalid("Choose a WAV file first")
-
-    /** Pushes the form into Rust. Rust validates every value. */
-    private fun applySettings(t: AudioTrack) {
-        val s = _state.value
-        t.setTrim(
-            FormInput.parseSecondsToMs(s.trimStart, "Trim start"),
-            FormInput.parseSecondsToMs(s.trimEnd, "Trim end"),
-        )
-        t.setHighPass(
-            if (s.highPassEnabled) HighPassSettings(FormInput.parseNumber(s.cutoffHz, "Cutoff")) else null,
-        )
-        t.setNoiseGate(
-            if (s.gateEnabled) NoiseGateSettings(FormInput.parseNumber(s.thresholdDb, "Threshold")) else null,
-        )
     }
 
     override fun onCleared() {
@@ -203,14 +248,7 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
         CoroutineScope(rust).launch {
             track?.close()
             track = null
-        }
-    }
-
-    private companion object {
-        inline fun <T> timed(block: () -> T): Pair<T, Long> {
-            val start = SystemClock.elapsedRealtime()
-            val result = block()
-            return result to SystemClock.elapsedRealtime() - start
+            exportFile.delete()
         }
     }
 }

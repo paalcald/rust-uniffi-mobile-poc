@@ -15,9 +15,12 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.espresso.Espresso
 import androidx.test.espresso.intent.Intents
+import androidx.test.espresso.intent.Intents.intended
 import androidx.test.espresso.intent.Intents.intending
+import androidx.test.espresso.intent.VerificationModes.times
 import androidx.test.espresso.intent.matcher.IntentMatchers.hasAction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.example.audiocore.OutputFormat
@@ -41,9 +44,10 @@ class WorkflowUiTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
     private lateinit var dir: File
+    private val work get() = WorkFiles(compose.activity)
 
     @Before fun setUp() {
-        dir = File(compose.activity.cacheDir, "ui-test").apply { deleteRecursively(); mkdirs() }
+        dir = File(compose.activity.noBackupFilesDir, "ui-test").apply { deleteRecursively(); mkdirs() }
         Intents.init()
     }
 
@@ -108,6 +112,8 @@ class WorkflowUiTest {
         // 1. Pick a file: metadata comes back from Rust.
         loadFile(recording())
         compose.onNodeWithText("Track: recording.wav").assertExists()
+        // Rust decoded the file during load, so the staged copy is already gone.
+        assertTrue(!work.staged.exists())
         compose.onNodeWithText("Duration: 4.000 s (192000 frames)").assertExists()
         compose.onNodeWithText("Format: 48.0 kHz · Stereo · 24-bit").assertExists()
         compose.onNodeWithText("Match source (24-bit)").assertExists()
@@ -142,14 +148,14 @@ class WorkflowUiTest {
         // 6. The export is a valid 24-bit WAV and identical to the preview.
         val wav = TestWav.read(exported)
         assertEquals(listOf(2, 48_000, 24, 144_000), listOf(wav.channels, wav.sampleRate, wav.bits, wav.frames))
-        val preview = File(compose.activity.cacheDir, "preview/preview.wav")
+        val preview = work.preview
         assertArrayEquals(preview.readBytes(), exported.readBytes())
         // The gate removed the hiss before the tone; the tone survives.
         val leadIn = wav.samples.take(2 * 24_000) // first 0.5 s
         assertTrue("lead-in not gated", leadIn.all { kotlin.math.abs(it) < 64 })
         assertTrue("tone missing", wav.samples.drop(2 * 48_000).take(2 * 48_000).any { it > 1_000_000 })
         // The temporary export copy was cleaned up.
-        assertTrue(File(compose.activity.cacheDir, "export").listFiles().isNullOrEmpty())
+        assertTrue(!work.export.exists())
     }
 
     @Test fun editingInvalidatesPreviewAndFormatChoiceIsHonoured() {
@@ -158,7 +164,7 @@ class WorkflowUiTest {
         button("Render preview").performClick()
         awaitStatus("Preview ready")
         assertTrue(status(), status().contains("16-bit"))
-        assertEquals(16, TestWav.read(File(compose.activity.cacheDir, "preview/preview.wav")).bits)
+        assertEquals(16, TestWav.read(work.preview).bits)
 
         // Any edit makes the preview stale.
         type(Tags.TRIM_END, "2")
@@ -182,6 +188,39 @@ class WorkflowUiTest {
         type(Tags.CUTOFF, "5")
         button("Render preview").performClick()
         awaitStatus("Invalid filter:")
+    }
+
+    @Test fun exportWithInvalidSettingsNeverOpensTheSaveDialog() {
+        loadFile(recording())
+        type(Tags.TRIM_END, "99")
+        button("Export WAV").performClick()
+        awaitStatus("Invalid trim:")
+        // Validation happens before any document is created.
+        intended(hasAction(Intent.ACTION_CREATE_DOCUMENT), times(0))
+        button("Export WAV").assertIsEnabled()
+    }
+
+    @Test fun cancellingTheSaveDialogDiscardsTheRender() {
+        loadFile(recording())
+        intending(hasAction(Intent.ACTION_CREATE_DOCUMENT))
+            .respondWith(Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null))
+        button("Export WAV").performClick()
+        awaitStatus("Export cancelled")
+        intended(hasAction(Intent.ACTION_CREATE_DOCUMENT), times(1))
+        assertTrue(!work.export.exists())
+        button("Render preview").assertIsEnabled()
+    }
+
+    @Test fun saveDialogResultWithoutPendingExportIsReported() {
+        // Simulates a picker result arriving after process death: a fresh
+        // ViewModel, Idle, with no export pending.
+        loadFile(recording())
+        val stray = File(dir, "stray.wav").apply { writeText("") }
+        compose.runOnUiThread {
+            ViewModelProvider(compose.activity)[AudioViewModel::class.java].finishExport(Uri.fromFile(stray))
+        }
+        awaitStatus("Export was interrupted")
+        button("Export WAV").assertIsEnabled()
     }
 
     @Test fun unsupportedFileShowsRustError() {

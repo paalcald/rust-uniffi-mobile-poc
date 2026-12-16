@@ -1,5 +1,6 @@
 package org.example.audiopoc
 
+import android.content.ActivityNotFoundException
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -29,6 +30,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -78,10 +80,24 @@ private fun AudioScreen(vm: AudioViewModel = viewModel()) {
         uri?.let(vm::load)
     }
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
-        uri?.let(vm::export)
+        if (uri != null) vm.finishExport(uri) else vm.cancelExport()
     }
-    val loaded = s.info != null
-    val enabled = loaded && !s.busy
+    // Export step 2: open the save dialog once a validated render is ready.
+    val op = s.operation
+    LaunchedEffect(op) {
+        if (op is Operation.ExportReady) {
+            try {
+                exporter.launch(op.suggestedName)
+                vm.exportDialogOpened()
+            } catch (e: ActivityNotFoundException) {
+                vm.exportDialogFailed(e.message ?: "no app can save documents")
+            }
+        }
+    }
+
+    val editing = s.editing
+    val form = editing?.form
+    val enabled = s.canEdit
 
     Column(
         Modifier
@@ -93,42 +109,43 @@ private fun AudioScreen(vm: AudioViewModel = viewModel()) {
         Text("Audio PoC", style = MaterialTheme.typography.headlineMedium)
         Text("Rust core v${remember { coreVersion() }}", style = MaterialTheme.typography.bodySmall)
 
-        Button(onClick = { picker.launch(arrayOf("audio/*")) }, enabled = !s.busy) {
+        Button(onClick = { picker.launch(arrayOf("audio/*")) }, enabled = s.operation == Operation.Idle) {
             Text("Choose WAV file")
         }
-        s.info?.let { TrackSummary(s.fileName.orEmpty(), it) }
+        editing?.let { TrackSummary(it.fileName, it.info) }
 
         Section("Trim (seconds)")
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            NumberField("Start", s.trimStart, enabled, Tags.TRIM_START, Modifier.weight(1f)) { v ->
+            NumberField("Start", form?.trimStart.orEmpty(), enabled, Tags.TRIM_START, Modifier.weight(1f)) { v ->
                 vm.edit { it.copy(trimStart = v) }
             }
-            NumberField("End", s.trimEnd, enabled, Tags.TRIM_END, Modifier.weight(1f)) { v ->
+            NumberField("End", form?.trimEnd.orEmpty(), enabled, Tags.TRIM_END, Modifier.weight(1f)) { v ->
                 vm.edit { it.copy(trimEnd = v) }
             }
         }
 
+        val f = form ?: Form(trimStart = "", trimEnd = "")
         Section("High-pass")
-        Toggle("Enabled", s.highPassEnabled, enabled, Tags.HIGH_PASS) { v -> vm.edit { it.copy(highPassEnabled = v) } }
-        NumberField("Cutoff (Hz)", s.cutoffHz, enabled && s.highPassEnabled, Tags.CUTOFF) { v ->
+        Toggle("Enabled", f.highPassEnabled, enabled, Tags.HIGH_PASS) { v -> vm.edit { it.copy(highPassEnabled = v) } }
+        NumberField("Cutoff (Hz)", f.cutoffHz, enabled && f.highPassEnabled, Tags.CUTOFF) { v ->
             vm.edit { it.copy(cutoffHz = v) }
         }
 
         Section("Noise gate")
-        Toggle("Enabled", s.gateEnabled, enabled, Tags.GATE) { v -> vm.edit { it.copy(gateEnabled = v) } }
-        NumberField("Threshold (dBFS)", s.thresholdDb, enabled && s.gateEnabled, Tags.THRESHOLD, signed = true) { v ->
+        Toggle("Enabled", f.gateEnabled, enabled, Tags.GATE) { v -> vm.edit { it.copy(gateEnabled = v) } }
+        NumberField("Threshold (dBFS)", f.thresholdDb, enabled && f.gateEnabled, Tags.THRESHOLD, signed = true) { v ->
             vm.edit { it.copy(thresholdDb = v) }
         }
 
         Section("Output format")
         Column(Modifier.selectableGroup()) {
-            OutputFormat.entries.forEach { f ->
+            OutputFormat.entries.forEach { fmt ->
                 Choice(
-                    label = FormInput.formatOptionLabel(f, s.info),
-                    selected = s.outputFormat == f,
+                    label = FormInput.formatOptionLabel(fmt, editing?.info),
+                    selected = f.outputFormat == fmt,
                     enabled = enabled,
-                    tag = Tags.format(f),
-                ) { vm.edit { it.copy(outputFormat = f) } }
+                    tag = Tags.format(fmt),
+                ) { vm.edit { it.copy(outputFormat = fmt) } }
             }
         }
 
@@ -138,18 +155,16 @@ private fun AudioScreen(vm: AudioViewModel = viewModel()) {
         }
         OutlinedButton(
             onClick = vm::togglePlayback,
-            enabled = !s.busy && s.preview != null,
+            enabled = s.canPlay,
             modifier = Modifier.fillMaxWidth(),
-        ) { Text(if (s.playing) "Stop preview" else "Play preview") }
-        Button(
-            onClick = { exporter.launch(FormInput.exportName(s.fileName)) },
-            enabled = enabled,
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("Export WAV") }
+        ) { Text(if (editing?.preview is Preview.Playing) "Stop preview" else "Play preview") }
+        Button(onClick = vm::startExport, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+            Text("Export WAV")
+        }
 
         Text(
-            "Status: ${s.status}",
-            color = if (s.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+            "Status: ${s.status.text}",
+            color = if (s.status is Status.Error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.testTag(Tags.STATUS),
         )
     }

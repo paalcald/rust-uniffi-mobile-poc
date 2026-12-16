@@ -19,7 +19,7 @@ track, trims it, applies a high-pass filter and a noise gate, and renders a
 | 5 — Preview and demo workflow | ✅ verified on emulator | ⏳ |
 | 6 — Measurement and docs | ✅ desktop + emulator ([benchmarks](docs/benchmarks.md)) | ⏳ needs device runs |
 
-Tests: 72 Rust, 10 Android JVM unit tests, 12 Android instrumented tests
+Tests: 80 Rust, 19 Android JVM unit tests, 15 Android instrumented tests
 (including end-to-end UI workflows), all run through Gradle's standard
 `check` / `connectedCheck` (see [Testing](#testing)). The iOS side has `scripts/build-ios.sh` ready but
 not yet run (see [iOS](#ios-next-steps)).
@@ -56,10 +56,11 @@ no UniFFI annotations.
 crates/audio_core/        Rust library: the only place audio logic lives
   src/api.rs              UniFFI facade: the only exported module
   src/error.rs            AudioError, the stable public error contract
-  src/limits.rs           Guardrails: 60 s, mono/stereo, 8–192 kHz, 64 MiB, filter ranges
+  src/limits.rs           Guardrails: 60 s, 8–192 kHz, 64 MiB, filter ranges, max input file
+  src/units.rs            Newtypes: Millis, Frames, SampleRate, Channels (+ the only ms↔frame math)
   src/audio/buffer.rs     Interleaved f32 buffer
   src/audio/wav.rs        Decoder + streaming 16/24-bit writer (atomic temp+rename)
-  src/edit/settings.rs    Edit description + ms→frame trim conversion
+  src/edit/settings.rs    Edit description; validated TrimRange
   src/dsp/high_pass.rs    RBJ Butterworth biquad (f64 state)
   src/dsp/noise_gate.rs   Linked-stereo gate (hold, attack/release, floor)
   src/render.rs           The single render path for preview and export
@@ -71,7 +72,9 @@ crates/uniffi-bindgen/    Bindgen CLI pinned to the same UniFFI version
 scripts/                  build-android.sh, build-ios.sh
 bindings/                 GENERATED (git-ignored): native libs + Kotlin/Swift sources
 apps/android/             Kotlin/Compose demo app
+  app/src/main/…/UiModel.kt     Screen state machine (sealed types + pure transitions), JVM-tested
   app/src/main/…/FormInput.kt   Pure UI logic (parsing/formatting), JVM-tested
+  app/src/main/…/WorkFiles.kt   The app's working files (not in cacheDir, see below)
   app/src/test/                 JVM unit tests
   app/src/androidTest/          On-device tests: bindings + UI workflows
 docs/benchmarks.md        Measurements
@@ -136,16 +139,28 @@ The Kotlin bindings call native code through **JNA** (no handwritten JNI).
 
 | Topic | Rule |
 |---|---|
-| Input | PCM int 8/16/24/32-bit or float 32-bit WAV (incl. WAVE_FORMAT_EXTENSIBLE), mono/stereo, 8–192 kHz, ≤ 60 s, ≤ 64 MiB decoded. Validated from the header before allocating. Truncated data, empty files and non-finite float samples → `InvalidAudioData`. |
+| Input | PCM int 8/16/24/32-bit or float 32-bit WAV (incl. WAVE_FORMAT_EXTENSIBLE), mono/stereo, 8–192 kHz, ≤ 60 s, ≤ 64 MiB decoded. Validated from the header before allocating. Files shorter than 1 ms (the API's resolution), truncated data and non-finite float samples → `InvalidAudioData`. Samples must be tightly packed: 24-bit samples in 4-byte containers are rejected as `UnsupportedFormat`, because hound 3.5 would misread them. |
 | Samples | Interleaved `f32`. Integers are scaled by `1/2^(bits-1)` (full-scale negative = -1.0). |
 | Time | `durationMs` is rounded **down**. Trim frames = `floor(ms × rate / 1000)` with an exclusive end; `endMs == durationMs` means "through the last frame". At least one frame is required. |
 | Order | Fixed: **trim → high-pass → noise gate → export**. Filter state starts at zero at the trim start, so earlier audio never leaks in. |
 | High-pass | 2nd-order Butterworth (RBJ cookbook, Q = 1/√2), 12 dB/oct, `f64` state per channel. Cutoff from 20 Hz to the lower of 20 kHz and 0.45 × rate. |
 | Noise gate | Threshold -96…0 dBFS. Linked-stereo peak detector (10 ms decay), 50 ms hold, 1 ms attack, 100 ms release, -60 dB floor; starts closed. A gate cannot tell noise from quiet wanted audio: it attenuates whatever is quiet. |
 | Output | PCM WAV at 16 or 24 bits, chosen per render: `MatchSource` gives 8/16-bit int → 16-bit and 24/32-bit int or float → 24-bit. Conversion is `round(x × 2^(bits-1))` saturated, with no dither, so input at the same depth round-trips bit-exactly, and 16 → 24-bit widening is exact. Out-of-range samples are clamped and counted in `clippedSamples`. |
-| Files | Written to a temp sibling, then fsynced and renamed, so no half-written files are left. The source is never written. Any output path that resolves to the source file (symlink, hard link, `..`, case variant) is refused. |
+| Files | Written to a temp sibling, then fsynced and renamed, so no half-written files are left. The source is never written. Any output path that resolves to the source file (symlink, hard link, `..`, case variant) is refused. On Android, working files live in `noBackupFilesDir`: Android purges `cacheDir` under storage pressure, which once deleted a preview between rendering and playing it. The staged input is deleted right after load, and copying stops at `maxInputFileBytes()`. |
+| Export (Android) | Render and validate first, then open the save dialog, then copy. Invalid settings never create a document. A cancelled, failed or orphaned dialog result cleans up its document and temp file. |
 | Memory | Source decoded once (≈ 22 MiB for 60 s of 48 kHz stereo). Renders stream in 4,096-frame chunks (32 KiB). Decode allocation is fallible, so running out of memory gives an error, not an abort. |
 | Threading | Calls are synchronous; call them off the UI thread. Settings are mutex-guarded, and a render uses a snapshot taken at its start. The Android app runs every call on one serial dispatcher. |
+
+## Design: making wrong states unrepresentable
+
+**Rust (internal).**
+- **Newtypes** for values that are easy to mix up. `Millis`, `Frames`, `SampleRate` and `Channels` are distinct types, and the only ms↔frame conversions are `SampleRate` methods.
+- **Parse, don't validate.** `Cutoff`, `Threshold` and `TrimRange` can only be built by checking constructors. `Cutoff` also carries the sample rate it was checked against. So the DSP and the renderer take proofs of validity instead of raw `f32`s plus "must be validated" comments.
+- **Typestate.** The decoder only accepts a `Header` produced by validation. `PcmWriter` is consumed by `finish()`, and a drop guard deletes its temp file on every other path.
+
+**At the UniFFI boundary,** only what UniFFI generates for *every* language from the Rust definitions: records (`HighPassSettings`, `NoiseGateSettings`, `TrackInfo`, …), the `OutputFormat` enum, and shared constants exposed as functions (`maxInputFileBytes()`). No per-language type mappings. Typestate deliberately stays inside Rust: UniFFI objects are shared, reference-counted handles, and Kotlin/Swift have no move semantics, so a "consumed" state could still be called from the foreign side.
+
+**Android.** The screen is a sealed-type state machine (`UiModel.kt`): `NoTrack | Editing(form, preview: None | Ready | Playing)`, plus one `Operation` (`Idle | Running | ExportReady | ExportDialogOpen`). States like "playing without a preview" or two operations at once can't be represented. The transitions are pure functions with JVM unit tests, and the ViewModel only performs side effects.
 
 ## Decisions (plan §15)
 
@@ -165,9 +180,9 @@ The Kotlin bindings call native code through **JNA** (no handwritten JNI).
 |---|---|---|---|
 | Rust unit | `crates/audio_core/src/**` (`#[cfg(test)]`) | desktop | Buffer, WAV decode/encode (8/16/24/32-bit, float, 16/24-bit writer), trim math, Butterworth response at 4 rates, gate timing, chunking invariance |
 | Rust integration | `crates/audio_core/tests/*.rs` | desktop | Public API: load contract, trims, filters, output formats, source protection, plus `workflow.rs`, the complete load → edit → preview → re-edit → export flow with signal checks |
-| Android JVM unit | `apps/android/app/src/test` | desktop JVM | `FormInput`: input parsing, formatting, export names, error messages |
+| Android JVM unit | `apps/android/app/src/test` | desktop JVM | State-machine transitions (`UiModel`), bounded staging copy, `FormInput` parsing/formatting/error messages |
 | Android bindings | `app/src/androidTest/…/AudioCoreBindingsTest.kt` | device/emulator | The real `.so` through the generated Kotlin: every error subclass, metadata, 24-bit bit-exact round trip, format resolution, concurrent renders, closed handles |
-| Android UI workflow | `app/src/androidTest/…/WorkflowUiTest.kt` | device/emulator | The real screen end to end: pick → configure → preview → play → export (system pickers stubbed with Espresso-Intents). Also stale-preview handling, format choice, invalid input, unsupported files |
+| Android UI workflow | `app/src/androidTest/…/WorkflowUiTest.kt` | device/emulator | The real screen end to end: pick → configure → preview → play → export (system pickers stubbed with Espresso-Intents). Also stale-preview handling, format choice, invalid input, unsupported files, export validation before the save dialog, cancelled dialogs, orphaned dialog results |
 
 Gradle is the single entry point and uses the standard lifecycle tasks.
 The Rust workspace is registered as a component whose tests run through

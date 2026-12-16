@@ -31,7 +31,7 @@ class AudioCoreBindingsTest {
 
     @Before fun setUp() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        dir = File(ctx.cacheDir, "bindings-test").apply { deleteRecursively(); mkdirs() }
+        dir = File(ctx.noBackupFilesDir, "bindings-test").apply { deleteRecursively(); mkdirs() }
     }
 
     @After fun tearDown() {

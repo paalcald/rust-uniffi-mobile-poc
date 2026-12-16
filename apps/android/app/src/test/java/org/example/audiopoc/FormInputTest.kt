@@ -74,6 +74,7 @@ class FormInputTest {
     @Test fun renderSummaryMentionsClippingOnlyWhenPresent() {
         val clean = RenderInfo("/p", 3_000uL, 48_000u, 2u, 144_000uL, 24u, 0uL)
         assertEquals("3.000 s · 24-bit · rendered in 5 ms", FormInput.renderSummary(clean, 5))
+        assertEquals("3.000 s · 24-bit", FormInput.renderSummary(clean, null))
         val clipped = clean.copy(clippedSamples = 12uL)
         assertTrue(FormInput.renderSummary(clipped, 5).endsWith("· 12 samples clipped"))
     }

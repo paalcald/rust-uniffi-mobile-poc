@@ -58,8 +58,10 @@ object FormInput {
     fun exportName(source: String?): String =
         (source?.substringBeforeLast('.')?.ifBlank { null } ?: "audio") + "-edited.wav"
 
-    fun renderSummary(info: RenderInfo, elapsedMs: Long): String =
-        "${formatSeconds(info.durationMs)} s · ${info.bitsPerSample}-bit · rendered in $elapsedMs ms" +
+    /** e.g. "3.000 s · 24-bit · rendered in 5 ms". The time is left out when [elapsedMs] is null. */
+    fun renderSummary(info: RenderInfo, elapsedMs: Long?): String =
+        "${formatSeconds(info.durationMs)} s · ${info.bitsPerSample}-bit" +
+            (elapsedMs?.let { " · rendered in $it ms" } ?: "") +
             if (info.clippedSamples > 0u) " · ${info.clippedSamples} samples clipped" else ""
 
     fun describe(e: AudioException): String = when (e) {

@@ -4,22 +4,50 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import org.example.audiocore.maxInputFileBytes
 
 /**
  * The document picker returns `content://` URIs, but Rust takes plain
- * filesystem paths. Copy the picked document into app-private cache storage
- * and give Rust that path.
+ * filesystem paths. Copy the picked document into app-private storage
+ * ([WorkFiles.staged]) and give Rust that path.
  */
 object Staging {
-    fun stage(context: Context, uri: Uri): File {
-        val dir = File(context.cacheDir, "staged").apply { mkdirs() }
+    /**
+     * Copies the picked document into cache storage. Stops (and deletes the
+     * partial copy) as soon as it exceeds [maxInputFileBytes], the limit
+     * defined once in Rust for every platform, so a huge pick never fills the
+     * cache. The caller deletes the returned file once Rust has loaded it.
+     */
+    fun stage(context: Context, uri: Uri, dest: File, maxBytes: Long = maxInputFileBytes().toLong()): File {
         // One source at a time: the previous staged copy is replaced.
-        val dest = File(dir, "source.wav")
-        context.contentResolver.openInputStream(uri).use { input ->
-            requireNotNull(input) { "Cannot open $uri" }
-            dest.outputStream().use { input.copyTo(it) }
+        dest.parentFile!!.mkdirs()
+        try {
+            context.contentResolver.openInputStream(uri).use { input ->
+                requireNotNull(input) { "Cannot open $uri" }
+                dest.outputStream().use { out -> copyAtMost(input, out, maxBytes) }
+            }
+        } catch (e: Throwable) {
+            dest.delete()
+            throw e
         }
         return dest
+    }
+
+    /** Copies [input] to [out], failing once more than [maxBytes] have been read. */
+    internal fun copyAtMost(input: InputStream, out: OutputStream, maxBytes: Long) {
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) return
+            total += n
+            if (total > maxBytes) {
+                throw FormInput.Invalid("File too large: over ${maxBytes / (1024 * 1024)} MiB")
+            }
+            out.write(buf, 0, n)
+        }
     }
 
     /** Copies a rendered file to a document the user chose for export. */
