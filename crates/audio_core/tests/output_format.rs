@@ -76,7 +76,7 @@ fn twenty_four_bit_to_16_bit_rounds_to_nearest() {
     let input = [
         0x12_3480, 0x12_347F, -0x12_3480, -0x12_3481, 8_388_607, -8_388_608,
     ];
-    write_int(&src, 1, 8_000, 24, &input);
+    write_int(&src, 1, 8_000, 24, &pad(&input, 8));
     let (info, spec, out) = render(
         &load(&src).unwrap(),
         &tmp_path(&dir, "o.wav"),
@@ -84,7 +84,10 @@ fn twenty_four_bit_to_16_bit_rounds_to_nearest() {
     );
     assert_eq!((info.bits_per_sample, spec.bits_per_sample), (16, 16));
     // round(x / 256), ties away from zero, saturated.
-    assert_eq!(out, [0x1235, 0x1234, -0x1235, -0x1235, 32_767, -32_768]);
+    assert_eq!(
+        out[..6],
+        [0x1235, 0x1234, -0x1235, -0x1235, 32_767, -32_768]
+    );
 }
 
 #[test]
@@ -111,7 +114,7 @@ fn sixteen_bit_source_matches_to_16_and_widens_exactly_to_24() {
 fn eight_bit_and_float_sources_resolve_match_source() {
     let dir = tempfile::tempdir().unwrap();
     let p8 = tmp_path(&dir, "s8.wav");
-    write_int(&p8, 1, 8_000, 8, &[-128, 0, 127]);
+    write_int(&p8, 1, 8_000, 8, &pad(&[-128, 0, 127], 8));
     let (info, _, _) = render(
         &load(&p8).unwrap(),
         &tmp_path(&dir, "o8.wav"),
@@ -120,7 +123,7 @@ fn eight_bit_and_float_sources_resolve_match_source() {
     assert_eq!(info.bits_per_sample, 16);
 
     let pf = tmp_path(&dir, "sf.wav");
-    write_f32(&pf, 1, 8_000, &[0.5, -0.25, 1.5]);
+    write_f32(&pf, 1, 8_000, &pad(&[0.5, -0.25, 1.5], 8));
     let (info, _, out) = render(
         &load(&pf).unwrap(),
         &tmp_path(&dir, "of.wav"),
@@ -128,7 +131,7 @@ fn eight_bit_and_float_sources_resolve_match_source() {
     );
     assert_eq!(info.bits_per_sample, 24);
     assert_eq!(info.clipped_samples, 1);
-    assert_eq!(out, [4_194_304, -2_097_152, 8_388_607]);
+    assert_eq!(out[..3], [4_194_304, -2_097_152, 8_388_607]);
 }
 
 #[test]

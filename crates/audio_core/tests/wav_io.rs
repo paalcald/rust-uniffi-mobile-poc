@@ -89,24 +89,18 @@ fn accepts_all_supported_encodings() {
 }
 
 #[test]
-fn duration_rounds_down() {
+fn duration_rounds_down_and_sub_millisecond_files_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    // 44 frames at 44.1 kHz = 0.9977 ms, which rounds down to 0.
-    let p = write_wav(
-        dir.path(),
-        "r.wav",
-        spec(1, 44_100, 16, SampleFormat::Int),
-        44,
-    );
-    assert_eq!(load(&p).unwrap().info().duration_ms, 0);
+    let s = spec(1, 44_100, 16, SampleFormat::Int);
     // 44_144 frames = 1000.997 ms, which rounds down to 1000.
-    let p = write_wav(
-        dir.path(),
-        "r2.wav",
-        spec(1, 44_100, 16, SampleFormat::Int),
-        44_144,
-    );
+    let p = write_wav(dir.path(), "r.wav", s, 44_144);
     assert_eq!(load(&p).unwrap().info().duration_ms, 1000);
+    // 44 frames = 0.998 ms: no whole millisecond, so the ms API couldn't address it.
+    let p = write_wav(dir.path(), "short.wav", s, 44);
+    assert!(matches!(load(&p), Err(AudioError::InvalidAudioData { .. })));
+    // 45 frames = 1.02 ms: accepted.
+    let p = write_wav(dir.path(), "ok.wav", s, 45);
+    assert_eq!(load(&p).unwrap().info().duration_ms, 1);
 }
 
 #[test]

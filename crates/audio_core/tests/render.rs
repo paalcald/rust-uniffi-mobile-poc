@@ -47,11 +47,11 @@ fn rendered_file_loads_again_with_same_metadata() {
 fn float_input_over_full_scale_is_clamped_and_counted() {
     let dir = tempfile::tempdir().unwrap();
     let src = tmp_path(&dir, "src.wav");
-    write_f32(&src, 1, 8_000, &[0.5, 1.5, -3.0, 0.0]);
+    write_f32(&src, 1, 8_000, &pad(&[0.5, 1.5, -3.0, 0.0], 8));
     let track = load(&src).unwrap();
     let (info, _, samples) = render_i16(&track, &tmp_path(&dir, "o.wav"));
     assert_eq!(info.clipped_samples, 2);
-    assert_eq!(samples, [16_384, i16::MAX, i16::MIN, 0]);
+    assert_eq!(samples[..4], [16_384, i16::MAX, i16::MIN, 0]);
 }
 
 #[test]

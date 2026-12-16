@@ -122,6 +122,14 @@ pub fn render_f32(track: &AudioTrack, out: &Path) -> Vec<f32> {
     s.into_iter().map(|v| f32::from(v) / 32_768.0).collect()
 }
 
+/// Pads with zeros to `len` samples. Every input must be at least 1 ms long
+/// (8 frames at 8 kHz), so tiny hand-written fixtures are padded.
+pub fn pad<T: Default + Clone>(v: &[T], len: usize) -> Vec<T> {
+    let mut out = v.to_vec();
+    out.resize(len.max(v.len()), T::default());
+    out
+}
+
 /// Writes interleaved integer samples at any supported bit depth.
 pub fn write_int(path: &Path, channels: u16, sample_rate: u32, bits: u16, samples: &[i32]) {
     let spec = WavSpec {
