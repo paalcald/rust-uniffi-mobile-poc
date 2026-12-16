@@ -22,6 +22,15 @@ object Staging {
         return dest
     }
 
+    /** Copies a rendered file to a document the user chose for export. */
+    fun copyToUri(context: Context, file: File, uri: Uri) {
+        // "wt" truncates, so re-exporting over a longer file leaves no stale tail.
+        context.contentResolver.openOutputStream(uri, "wt").use { out ->
+            requireNotNull(out) { "Cannot write to $uri" }
+            file.inputStream().use { it.copyTo(out) }
+        }
+    }
+
     fun displayName(context: Context, uri: Uri): String =
         context.contentResolver
             .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)

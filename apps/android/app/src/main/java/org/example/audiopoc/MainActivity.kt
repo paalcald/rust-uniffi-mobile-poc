@@ -8,38 +8,42 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.example.audiocore.AudioException
-import org.example.audiocore.AudioTrack
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import org.example.audiocore.TrackInfo
 import org.example.audiocore.coreVersion
-
-private const val TAG = "AudioPoC"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Calling coreVersion() first loads libaudio_core.so through JNA and
         // checks the UniFFI contract version and API checksums.
-        Log.i(TAG, "Rust audio_core ${coreVersion()} loaded")
+        Log.i("AudioPoC", "Rust audio_core ${coreVersion()} loaded")
         setContent {
             MaterialTheme {
                 Surface(Modifier.fillMaxSize()) { AudioScreen() }
@@ -48,83 +52,121 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private sealed interface LoadState {
-    data object Idle : LoadState
-    data object Loading : LoadState
-    data class Loaded(val name: String, val info: TrackInfo) : LoadState
-    data class Failed(val message: String) : LoadState
-}
-
+/** One plain screen: a control surface for the Rust API, not a design deliverable. */
 @Composable
-private fun AudioScreen() {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var state by remember { mutableStateOf<LoadState>(LoadState.Idle) }
+private fun AudioScreen(vm: AudioViewModel = viewModel()) {
+    val s by vm.state.collectAsStateWithLifecycle()
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        state = LoadState.Loading
-        scope.launch {
-            state = withContext(Dispatchers.IO) {
-                // Providers may throw from query() (revoked grant, buggy cloud
-                // provider). The name is cosmetic, so fall back instead of crashing.
-                val name = runCatching { Staging.displayName(context, uri) }
-                    .getOrDefault("selected file")
-                try {
-                    val path = Staging.stage(context, uri).absolutePath
-                    // Milestone 1 only needs metadata, so the handle is freed right away.
-                    val info = AudioTrack.load(path).use { it.info() }
-                    Log.i(TAG, "Loaded $name: $info")
-                    LoadState.Loaded(name, info)
-                } catch (e: AudioException) {
-                    Log.w(TAG, "Rust rejected $name", e)
-                    LoadState.Failed("${e.javaClass.simpleName}: ${e.detail()}")
-                } catch (e: Exception) {
-                    Log.e(TAG, "Staging failed for $name", e)
-                    LoadState.Failed("Could not read file: ${e.message}")
-                }
-            }
-        }
+        uri?.let(vm::load)
     }
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
+        uri?.let(vm::export)
+    }
+    val loaded = s.info != null
+    val enabled = loaded && !s.busy
 
     Column(
-        Modifier.safeDrawingPadding().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier
+            .safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text("Audio PoC", style = MaterialTheme.typography.headlineMedium)
         Text("Rust core v${remember { coreVersion() }}", style = MaterialTheme.typography.bodySmall)
 
-        Button(
-            onClick = { picker.launch(arrayOf("audio/*")) },
-            enabled = state != LoadState.Loading,
-        ) { Text("Choose WAV file") }
-
-        when (val s = state) {
-            LoadState.Idle -> Text("Status: Ready")
-            LoadState.Loading -> Text("Status: Loading…")
-            is LoadState.Loaded -> TrackSummary(s.name, s.info)
-            is LoadState.Failed -> Text("Error: ${s.message}", color = MaterialTheme.colorScheme.error)
+        Button(onClick = { picker.launch(arrayOf("audio/*")) }, enabled = !s.busy) {
+            Text("Choose WAV file")
         }
+        s.info?.let { TrackSummary(s.fileName.orEmpty(), it) }
+
+        Section("Trim (seconds)")
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            NumberField("Start", s.trimStart, enabled, Modifier.weight(1f)) { v -> vm.edit { it.copy(trimStart = v) } }
+            NumberField("End", s.trimEnd, enabled, Modifier.weight(1f)) { v -> vm.edit { it.copy(trimEnd = v) } }
+        }
+
+        Section("High-pass")
+        Toggle("Enabled", s.highPassEnabled, enabled) { v -> vm.edit { it.copy(highPassEnabled = v) } }
+        NumberField("Cutoff (Hz)", s.cutoffHz, enabled && s.highPassEnabled) { v -> vm.edit { it.copy(cutoffHz = v) } }
+
+        Section("Noise gate")
+        Toggle("Enabled", s.gateEnabled, enabled) { v -> vm.edit { it.copy(gateEnabled = v) } }
+        NumberField("Threshold (dBFS)", s.thresholdDb, enabled && s.gateEnabled, signed = true) { v ->
+            vm.edit { it.copy(thresholdDb = v) }
+        }
+
+        HorizontalDivider()
+        Button(onClick = vm::renderPreview, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+            Text("Render preview")
+        }
+        OutlinedButton(
+            onClick = vm::togglePlayback,
+            enabled = !s.busy && s.preview != null,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(if (s.playing) "Stop preview" else "Play preview") }
+        Button(
+            onClick = { exporter.launch(exportName(s.fileName)) },
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Export WAV") }
+
+        Text(
+            "Status: ${s.status}",
+            color = if (s.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 
 @Composable
 private fun TrackSummary(name: String, info: TrackInfo) {
-    val seconds = info.durationMs.toLong() / 1000.0
     val khz = info.sampleRateHz.toInt() / 1000.0
-    val layout = when (info.channels.toInt()) { 1 -> "Mono"; 2 -> "Stereo"; else -> "${info.channels} ch" }
+    val layout = if (info.channels.toInt() == 1) "Mono" else "Stereo"
     Text("Track: $name")
-    Text("Duration: ${"%.1f".format(seconds)} s (${info.frameCount} frames)")
+    Text("Duration: ${formatSeconds(info.durationMs)} s (${info.frameCount} frames)")
     Text("Format: ${"%.1f".format(khz)} kHz · $layout")
 }
 
-private fun AudioException.detail(): String = when (this) {
-    is AudioException.FileNotFound -> detail
-    is AudioException.UnsupportedFormat -> detail
-    is AudioException.InvalidAudioData -> detail
-    is AudioException.DurationLimitExceeded -> detail
-    is AudioException.UnsupportedChannelCount -> detail
-    is AudioException.InvalidTrimRange -> detail
-    is AudioException.InvalidFilterSettings -> detail
-    is AudioException.OutputWriteFailed -> detail
+@Composable
+private fun Section(title: String) {
+    Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
 }
+
+@Composable
+private fun Toggle(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    // The whole row is the touch target (and one node for TalkBack).
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .toggleable(value = checked, enabled = enabled, role = Role.Checkbox, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
+        Text(label, Modifier.padding(start = 12.dp))
+    }
+}
+
+@Composable
+private fun NumberField(
+    label: String,
+    value: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    signed: Boolean = false,
+    onChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        enabled = enabled,
+        singleLine = true,
+        // The decimal keyboard has no minus key on many IMEs, so signed fields use text.
+        keyboardOptions = KeyboardOptions(keyboardType = if (signed) KeyboardType.Text else KeyboardType.Decimal),
+        modifier = modifier.fillMaxWidth(),
+    )
+}
+
+private fun exportName(source: String?): String =
+    (source?.substringBeforeLast('.') ?: "audio") + "-edited.wav"
