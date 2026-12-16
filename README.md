@@ -150,50 +150,6 @@ Cargo but doesn't generate bindings. UniFFI's own docs recommend
 The plugin here is that recommendation done properly, in about 360 lines of
 typed tasks.
 
-## Lessons learned
-
-These are the things that cost time, or would have shipped as bugs, in a
-first Rust-on-mobile project:
-
-1. **Don't fully strip the Rust library.** UniFFI's library-mode generator
-   reads the API from `UNIFFI_META_*` symbols. `strip = true` deletes them,
-   and generation fails with "No UniFFI metadata". Use
-   `strip = "debuginfo"` and let AGP strip the APK copy.
-2. **The Kotlin bindings use JNA, and JNA ships extra ABIs.** Without
-   `abiFilters`, the APK installs on devices where your `.so` doesn't exist.
-   The plugin derives the filters from the ABI list, so the two can't drift.
-3. **Lint the generated code.** The UniFFI 0.33 Kotlin output calls an
-   API-28 method without a version check. Lint caught it, which is why
-   `minSdk` is 28. But lint *skips generated sources by default*: moving the
-   bindings into `build/generated/` silently turned that check off until
-   `checkGeneratedSources` was enabled.
-4. **Typestate stays inside Rust.** UniFFI objects are shared,
-   reference-counted handles, and Kotlin and Swift have no move semantics, so
-   a "consumed" state can't be enforced across the boundary. The boundary uses
-   what UniFFI generates for *every* language from Rust alone: records, enums,
-   errors and exported constants. Inside Rust, newtypes (`Millis` vs
-   `Frames`) and checking constructors ("parse, don't validate") make
-   invalid states unrepresentable.
-5. **Android purges `cacheDir` whenever storage runs low.** A flaky UI test
-   showed a preview deleted between rendering and playing. Files the app
-   still needs belong in `noBackupFilesDir`.
-6. **Check your codec crate against odd but legal files.** `hound` decodes
-   24-bit samples stored in 4-byte containers incorrectly. The core now
-   rejects that layout with a clear error instead of producing noise.
-7. **The API is synchronous, so call it off the main thread.** The Android app
-   runs every Rust call on one serial background dispatcher, and the Rust side
-   guards its state with a mutex.
-
-## Results
-
-On a desktop (i7-1260P), a 60 s stereo 48 kHz track **loads in ~49 ms**, and
-**trim + high-pass + gate + 16-bit export takes ~46 ms**. That is about
-1,250× real time, including writing and syncing the file. Peak extra memory
-during a render is one 32 KiB chunk. On the Android emulator the 4 s demo
-file renders in under 25 ms. Emulator numbers reflect the host CPU, not a
-phone: see [docs/benchmarks.md](docs/benchmarks.md) for the full tables and
-caveats. Physical-device runs are still to do.
-
 ## Testing
 
 | Suite | Runs on | Covers |
