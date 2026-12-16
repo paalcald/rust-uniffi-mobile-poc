@@ -48,7 +48,11 @@ abstract class CargoAndroidBuild : CargoTask() {
         for (abi in abis.get().map(AndroidAbi::of)) {
             val clang = File(toolchain, abi.clang(minSdk.get()) + exe).path
             cargo(
-                listOf("build", "--locked", "-p", crate.get(), "--target", abi.rustTarget, "--profile", profile.get()),
+                listOf(
+                    "build", "--locked", "-p", crate.get(), "--target", abi.rustTarget, "--profile", profile.get(),
+                    // Explicit, so CARGO_TARGET_DIR or build.target-dir can't move the output elsewhere.
+                    "--target-dir", workspace.get().dir("target").asFile.path,
+                ),
                 env = mapOf(
                     abi.linkerEnv to clang,
                     // For any build scripts that compile C (the `cc` crate).
@@ -59,8 +63,10 @@ abstract class CargoAndroidBuild : CargoTask() {
             // Cargo's `dev` profile builds into `debug/`; every other profile into its own name.
             val profileDir = if (profile.get() == "dev") "debug" else profile.get()
             val lib = "lib${libraryName.get()}.so"
+            val built = workspace.get().file("target/${abi.rustTarget}/$profileDir/$lib").asFile
+            check(built.isFile) { "cargo succeeded but $built is missing" }
             fs.copy {
-                from(workspace.get().file("target/${abi.rustTarget}/$profileDir/$lib"))
+                from(built)
                 into(outputDir.get().dir(abi.abi))
             }
         }
