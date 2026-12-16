@@ -1,6 +1,8 @@
 package org.example.audiopoc
 
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.unit.Dp
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -101,8 +103,36 @@ fun WaveformCard(
     enabled: Boolean,
     edit: Edit,
     onCancel: () -> Unit,
+    /**
+     * Landscape: one toolbar row holds the tools, the clip, the status and
+     * [trailing] (the transport), and the hint is left out, so the
+     * waveform gets the height.
+     */
+    compact: Boolean = false,
+    waveformHeight: Dp = 208.dp,
+    trailing: @Composable RowScope.() -> Unit = {},
 ) {
     var editingClip by rememberSaveable { mutableStateOf(false) }
+    val clipButton = @Composable {
+        TextButton(onClick = { editingClip = true }, enabled = enabled, modifier = Modifier.testTag(Tags.CLIP)) {
+            Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Clip ${FormInput.formatClock(editing.clip.startMs)} – ${FormInput.formatClock(editing.clip.endMs)}")
+        }
+    }
+    val cancelButton = @Composable {
+        if (operation is Operation.Rendering) {
+            TextButton(onClick = onCancel, modifier = Modifier.testTag(Tags.CANCEL)) { Text("Cancel") }
+        }
+    }
+    val status = @Composable {
+        Text(
+            statusLine(editing, operation),
+            style = MaterialTheme.typography.labelMedium,
+            color = if (editing.preview.rendered != null) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.testTag(Tags.STATUS),
+        )
+    }
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
         Column(Modifier.padding(vertical = 12.dp)) {
             Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -122,14 +152,23 @@ fun WaveformCard(
                         ) { Text(tool.third) }
                     }
                 }
-                Spacer(Modifier.weight(1f))
+                if (!compact) Spacer(Modifier.weight(1f))
                 IconButton(
                     onClick = { edit { it.clearCuts() } },
                     enabled = enabled && editing.cuts.isNotEmpty(),
                     modifier = Modifier.testTag(Tags.CLEAR_CUTS),
                 ) { Icon(Icons.Outlined.ClearAll, contentDescription = "Clear cuts") }
+                if (compact) {
+                    clipButton()
+                    Spacer(Modifier.weight(1f))
+                    cancelButton()
+                    status()
+                    Spacer(Modifier.width(8.dp))
+                    trailing()
+                }
             }
-            Text(
+            // In landscape only the limit warning is worth the height.
+            if (!compact || (editing.tool == Tool.CUT && !editing.canCut)) Text(
                 when (editing.tool) {
                     Tool.SELECT -> "Tap a section to edit its effects · drag the handles to clip"
                     Tool.CUT -> if (editing.canCut) {
@@ -149,7 +188,7 @@ fun WaveformCard(
                     enabled = enabled,
                     onTap = { ms, tolerance -> edit { it.tap(ms, tolerance) } },
                     onMoveHandle = { h, ms -> edit { it.moveHandle(h, ms) } },
-                    modifier = Modifier.fillMaxWidth().height(208.dp),
+                    modifier = Modifier.fillMaxWidth().height(waveformHeight),
                 )
                 // Only an async render can be stopped, so only it shows progress (over the waveform) and Cancel.
                 (operation as? Operation.Rendering)?.let { r ->
@@ -159,22 +198,13 @@ fun WaveformCard(
                     )
                 }
             }
-            Row(Modifier.padding(start = 4.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { editingClip = true }, enabled = enabled, modifier = Modifier.testTag(Tags.CLIP)) {
-                    Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Clip ${FormInput.formatClock(editing.clip.startMs)} – ${FormInput.formatClock(editing.clip.endMs)}")
+            if (!compact) {
+                Row(Modifier.padding(start = 4.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    clipButton()
+                    Spacer(Modifier.weight(1f))
+                    cancelButton()
+                    status()
                 }
-                Spacer(Modifier.weight(1f))
-                if (operation is Operation.Rendering) {
-                    TextButton(onClick = onCancel, modifier = Modifier.testTag(Tags.CANCEL)) { Text("Cancel") }
-                }
-                Text(
-                    statusLine(editing, operation),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (editing.preview.rendered != null) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.testTag(Tags.STATUS),
-                )
             }
         }
     }
