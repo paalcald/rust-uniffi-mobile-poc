@@ -3,7 +3,7 @@
 //! Layout: **interleaved `f32`**, nominal range [-1.0, 1.0]. Frame `f`,
 //! channel `c` lives at `samples[f * channels + c]`.
 
-use crate::edit::settings::TrimRange;
+use crate::edit::settings::SourceRange;
 use crate::units::{Channels, Frames, Millis, SampleRate};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,9 +53,9 @@ impl AudioBuffer {
         &self.samples
     }
 
-    /// The interleaved samples of `range`. A [`TrimRange`] is only built
+    /// The interleaved samples of `range`. A [`SourceRange`] is only built
     /// against this buffer's length, so it is always in bounds.
-    pub fn samples_in(&self, range: TrimRange) -> &[f32] {
+    pub fn samples_in(&self, range: SourceRange) -> &[f32] {
         let ch = self.channels.count();
         &self.samples[range.start().get() * ch..range.end().get() * ch]
     }
@@ -84,7 +84,7 @@ mod tests {
             Channels::Stereo,
             rate(8_000),
         );
-        let r = TrimRange::new(Millis::new(1), Millis::new(2), &b).unwrap();
+        let r = SourceRange::new(Millis::new(1), Millis::new(2), &b).unwrap();
         // frames 8..16, stereo
         assert_eq!(
             b.samples_in(r),

@@ -4,6 +4,7 @@ use crate::units::SampleRate;
 
 pub(crate) mod high_pass;
 pub(crate) mod noise_gate;
+pub(crate) mod sections;
 
 /// One-pole smoothing coefficient for a time constant in seconds: each
 /// sample moves `1 - coef` of the way toward the target.

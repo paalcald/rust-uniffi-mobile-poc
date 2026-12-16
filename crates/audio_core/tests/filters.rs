@@ -21,9 +21,7 @@ fn mixture(dir: &tempfile::TempDir, secs: f32) -> std::path::PathBuf {
 fn high_pass_attenuates_low_component_of_mixture_on_both_channels() {
     let dir = tempfile::tempdir().unwrap();
     let track = load(&mixture(&dir, 1.0)).unwrap();
-    track
-        .set_high_pass(Some(HighPassSettings { cutoff_hz: 200.0 }))
-        .unwrap();
+    set_effects(&track, Some(HighPassSettings { cutoff_hz: 200.0 }), None).unwrap();
     let out = render_f32(&track, &tmp_path(&dir, "o.wav"));
     let settled = &out[2 * 9_600..]; // skip 0.2 s of settling
     for ch in 0..2 {
@@ -55,11 +53,9 @@ fn filter_state_starts_at_trim_start() {
 
     let a = load(&src).unwrap();
     a.set_trim(500, 750).unwrap();
-    a.set_high_pass(hp).unwrap();
-    a.set_noise_gate(gate).unwrap();
+    set_effects(&a, hp, gate).unwrap();
     let b = load(&part).unwrap();
-    b.set_high_pass(hp).unwrap();
-    b.set_noise_gate(gate).unwrap();
+    set_effects(&b, hp, gate).unwrap();
 
     assert_eq!(
         render_i16(&a, &tmp_path(&dir, "a.wav")).2,
@@ -77,11 +73,10 @@ fn gate_removes_quiet_section_and_keeps_loud_one() {
     write_f32(&src, 1, RATE, &x);
 
     let track = load(&src).unwrap();
-    track
-        .set_noise_gate(Some(NoiseGateSettings {
-            threshold_db: -40.0,
-        }))
-        .unwrap();
+    let gate = Some(NoiseGateSettings {
+        threshold_db: -40.0,
+    });
+    set_effects(&track, None, gate).unwrap();
     let out = render_f32(&track, &tmp_path(&dir, "o.wav"));
 
     let loud = rms(&out[480..24_000], 1, 0, 0);
@@ -101,18 +96,16 @@ fn invalid_filter_settings_are_rejected_and_previous_kept() {
     write_i16(&src, spec16(1, 8_000), &ramp(8_000, 1));
     let track = load(&src).unwrap();
 
-    track
-        .set_high_pass(Some(HighPassSettings { cutoff_hz: 1_000.0 }))
-        .unwrap();
+    set_effects(&track, Some(HighPassSettings { cutoff_hz: 1_000.0 }), None).unwrap();
     for cutoff in [0.0, 19.0, 3_601.0, f32::NAN] {
         assert!(matches!(
-            track.set_high_pass(Some(HighPassSettings { cutoff_hz: cutoff })),
+            set_effects(&track, Some(HighPassSettings { cutoff_hz: cutoff }), None),
             Err(AudioError::InvalidFilterSettings { .. })
         ));
     }
     for t in [-97.0, 1.0, f32::INFINITY] {
         assert!(matches!(
-            track.set_noise_gate(Some(NoiseGateSettings { threshold_db: t })),
+            set_effects(&track, None, Some(NoiseGateSettings { threshold_db: t })),
             Err(AudioError::InvalidFilterSettings { .. })
         ));
     }
@@ -128,16 +121,11 @@ fn disabling_filters_restores_bit_exact_output() {
     let input = ramp(4_800, 2);
     write_i16(&src, spec16(2, RATE), &input);
     let track = load(&src).unwrap();
-    track
-        .set_high_pass(Some(HighPassSettings { cutoff_hz: 500.0 }))
-        .unwrap();
-    track
-        .set_noise_gate(Some(NoiseGateSettings {
-            threshold_db: -20.0,
-        }))
-        .unwrap();
-    track.set_high_pass(None).unwrap();
-    track.set_noise_gate(None).unwrap();
+    let gate = Some(NoiseGateSettings {
+        threshold_db: -20.0,
+    });
+    set_effects(&track, Some(HighPassSettings { cutoff_hz: 500.0 }), gate).unwrap();
+    track.set_effect_sections(vec![]).unwrap();
     assert_eq!(render_i16(&track, &tmp_path(&dir, "o.wav")).2, input);
 }
 
@@ -146,14 +134,10 @@ fn combined_chain_output_is_finite_and_full_length() {
     let dir = tempfile::tempdir().unwrap();
     let track = load(&mixture(&dir, 2.0)).unwrap();
     track.set_trim(250, 1_750).unwrap();
-    track
-        .set_high_pass(Some(HighPassSettings { cutoff_hz: 80.0 }))
-        .unwrap();
-    track
-        .set_noise_gate(Some(NoiseGateSettings {
-            threshold_db: -45.0,
-        }))
-        .unwrap();
+    let gate = Some(NoiseGateSettings {
+        threshold_db: -45.0,
+    });
+    set_effects(&track, Some(HighPassSettings { cutoff_hz: 80.0 }), gate).unwrap();
     let out = tmp_path(&dir, "o.wav");
     let info = track
         .render_to_file(out.to_str().unwrap().into(), OutputFormat::Pcm16)

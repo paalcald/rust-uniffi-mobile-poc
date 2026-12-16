@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::audio::buffer::AudioBuffer;
 use crate::audio::wav::{self, Encoding, PcmBits};
-use crate::dsp::{high_pass::Cutoff, noise_gate::Threshold};
-use crate::edit::settings::{EditSettings, TrimRange};
+use crate::audio::waveform;
+use crate::edit::settings::{EditSettings, EffectSections, SectionRequest, SourceRange};
 use crate::error::AudioError;
 use crate::render::{self, Flow, OnProgress};
 use crate::units::Millis;
@@ -66,6 +66,28 @@ pub struct RenderInfo {
     pub bits_per_sample: u8,
     /// Samples outside [-1.0, 1.0] that were clamped on export. 0 means no clipping.
     pub clipped_samples: u64,
+}
+
+/// Effects applied to one section of the source, `[start_ms, end_ms)` on the
+/// source timeline (the same millisecond rules as
+/// [`AudioTrack::set_trim`]). A section with neither effect changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct EffectSection {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    #[uniffi(default = None)]
+    pub high_pass: Option<HighPassSettings>,
+    #[uniffi(default = None)]
+    pub noise_gate: Option<NoiseGateSettings>,
+}
+
+/// A min/max summary of the source for drawing: `mins[i]` and `maxs[i]` are
+/// the extremes of bucket `i`, over all channels, within [-1.0, 1.0].
+/// Buckets split the track into equal consecutive frame ranges.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Waveform {
+    pub mins: Vec<f32>,
+    pub maxs: Vec<f32>,
 }
 
 /// Second-order Butterworth high-pass filter (12 dB/octave).
@@ -139,7 +161,7 @@ impl AudioTrack {
     /// `info().duration_ms` means "to the very end", including the
     /// sub-millisecond tail. On error the previous trim is kept.
     pub fn set_trim(&self, start_ms: u64, end_ms: u64) -> Result<(), AudioError> {
-        let trim = TrimRange::new(Millis::new(start_ms), Millis::new(end_ms), &self.source)?;
+        let trim = SourceRange::new(Millis::new(start_ms), Millis::new(end_ms), &self.source)?;
         self.settings().trim = Some(trim);
         Ok(())
     }
@@ -149,24 +171,38 @@ impl AudioTrack {
         self.settings().trim = None;
     }
 
-    /// Enables (`Some`) or disables (`None`) the high-pass filter. On error
-    /// the previous setting is kept.
-    pub fn set_high_pass(&self, settings: Option<HighPassSettings>) -> Result<(), AudioError> {
-        let cutoff = settings
-            .map(|s| Cutoff::new(s.cutoff_hz, self.source.rate()))
-            .transpose()?;
-        self.settings().high_pass = cutoff;
+    /// Replaces all effect sections. Sections may be given in any order and
+    /// may touch, but not overlap. An empty list removes every effect. They
+    /// apply on the source timeline, independently of the trim, with a short
+    /// crossfade at each edge so switching an effect on or off never clicks.
+    /// Every section is validated (range within the track, filter settings)
+    /// and any problem is `InvalidFilterSettings`. On error the previous
+    /// sections are kept.
+    pub fn set_effect_sections(&self, sections: Vec<EffectSection>) -> Result<(), AudioError> {
+        let requests: Vec<SectionRequest> = sections
+            .iter()
+            .map(|s| SectionRequest {
+                start: Millis::new(s.start_ms),
+                end: Millis::new(s.end_ms),
+                high_pass_hz: s.high_pass.map(|h| h.cutoff_hz),
+                noise_gate_db: s.noise_gate.map(|g| g.threshold_db),
+            })
+            .collect();
+        let effects = EffectSections::new(&requests, &self.source)?;
+        self.settings().effects = effects;
         Ok(())
     }
 
-    /// Enables (`Some`) or disables (`None`) the noise gate. On error the
-    /// previous setting is kept.
-    pub fn set_noise_gate(&self, settings: Option<NoiseGateSettings>) -> Result<(), AudioError> {
-        let threshold = settings
-            .map(|s| Threshold::new(s.threshold_db))
-            .transpose()?;
-        self.settings().noise_gate = threshold;
-        Ok(())
+    /// A waveform summary of the whole source in `buckets` buckets, for
+    /// drawing (typically one per horizontal pixel). Only these peaks cross
+    /// the boundary, never the samples. The count is clamped to
+    /// 1 ..= 8192 and to the frame count, so any request succeeds.
+    pub fn waveform(&self, buckets: u32) -> Waveform {
+        let p = waveform::peaks(&self.source, buckets);
+        Waveform {
+            mins: p.mins,
+            maxs: p.maxs,
+        }
     }
 
     /// Renders the current edit to a new PCM WAV in `format` at
@@ -197,7 +233,7 @@ impl AudioTrack {
                 detail: format!("{output_path}: refusing to overwrite the source file"),
             });
         }
-        let snapshot = *self.settings();
+        let snapshot = self.settings().clone();
         let bits = match format {
             OutputFormat::MatchSource => PcmBits::matching(self.encoding),
             OutputFormat::Pcm16 => PcmBits::Sixteen,

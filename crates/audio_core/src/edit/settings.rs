@@ -8,17 +8,19 @@ use crate::audio::buffer::AudioBuffer;
 use crate::dsp::high_pass::Cutoff;
 use crate::dsp::noise_gate::Threshold;
 use crate::error::AudioError;
+use crate::limits;
 use crate::units::{Frames, Millis};
 
-/// A non-empty frame range `[start, end)` within one specific source.
-/// It can only be built by [`TrimRange::new`] or [`TrimRange::whole`].
+/// A non-empty frame range `[start, end)` within one specific source: the
+/// trim, or the span of an effect section. It can only be built by
+/// [`SourceRange::new`] or [`SourceRange::whole`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TrimRange {
+pub(crate) struct SourceRange {
     start: Frames,
     end: Frames,
 }
 
-impl TrimRange {
+impl SourceRange {
     /// Converts a millisecond request into frames of `source`.
     ///
     /// Rules:
@@ -78,12 +80,106 @@ impl TrimRange {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct EditSettings {
-    /// `None` means the whole track.
-    pub trim: Option<TrimRange>,
+/// The effects applied to one span of the source, in the fixed order
+/// high-pass → noise gate. Built only by [`EffectSections::new`], so its
+/// span lies within the source and its settings are valid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct EffectSpan {
+    pub range: SourceRange,
     pub high_pass: Option<Cutoff>,
     pub noise_gate: Option<Threshold>,
+}
+
+impl EffectSpan {
+    /// True if the span changes nothing (no effect enabled).
+    pub fn is_empty(&self) -> bool {
+        self.high_pass.is_none() && self.noise_gate.is_none()
+    }
+}
+
+/// An unchecked effect section, as requested through the API.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SectionRequest {
+    pub start: Millis,
+    pub end: Millis,
+    pub high_pass_hz: Option<f32>,
+    pub noise_gate_db: Option<f32>,
+}
+
+/// Effect spans sorted by start, never overlapping (they may touch), at
+/// most [`limits::MAX_EFFECT_SECTIONS`]. Holding one proves all of that, so
+/// the renderer can assume at most one span is active at any frame.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct EffectSections(Vec<EffectSpan>);
+
+impl EffectSections {
+    /// Validates every request against `source`, in any order. Errors are
+    /// all `InvalidFilterSettings`, naming the section by its position in
+    /// `requests`, so one setter reports one category.
+    pub fn new(requests: &[SectionRequest], source: &AudioBuffer) -> Result<Self, AudioError> {
+        let invalid = |detail: String| AudioError::InvalidFilterSettings { detail };
+        if requests.len() > limits::MAX_EFFECT_SECTIONS {
+            return Err(invalid(format!(
+                "{} effect sections (at most {})",
+                requests.len(),
+                limits::MAX_EFFECT_SECTIONS
+            )));
+        }
+        let mut spans = requests
+            .iter()
+            .enumerate()
+            .map(|(i, r)| Self::span(r, source).map_err(|e| invalid(format!("section {i}: {e}"))))
+            .collect::<Result<Vec<_>, _>>()?;
+        spans.sort_by_key(|s| s.range.start());
+        if let Some(w) = spans
+            .windows(2)
+            .find(|w| w[0].range.end() > w[1].range.start())
+        {
+            return Err(invalid(format!(
+                "sections overlap at frames {}–{}",
+                w[1].range.start().get(),
+                w[0].range.end().get()
+            )));
+        }
+        Ok(Self(spans))
+    }
+
+    /// One validated span. The error text is the reason without its
+    /// category, so [`Self::new`] can prefix the section.
+    fn span(r: &SectionRequest, source: &AudioBuffer) -> Result<EffectSpan, String> {
+        let detail = |e: AudioError| match e {
+            AudioError::InvalidTrimRange { detail }
+            | AudioError::InvalidFilterSettings { detail } => detail,
+            other => other.to_string(),
+        };
+        Ok(EffectSpan {
+            range: SourceRange::new(r.start, r.end, source).map_err(detail)?,
+            high_pass: r
+                .high_pass_hz
+                .map(|hz| Cutoff::new(hz, source.rate()))
+                .transpose()
+                .map_err(detail)?,
+            noise_gate: r
+                .noise_gate_db
+                .map(Threshold::new)
+                .transpose()
+                .map_err(detail)?,
+        })
+    }
+
+    /// The spans that change something, in source order.
+    pub fn active(&self) -> impl Iterator<Item = &EffectSpan> {
+        self.0.iter().filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct EditSettings {
+    /// `None` means the whole track.
+    pub trim: Option<SourceRange>,
+    /// Effects on the source timeline. The trim decides what is rendered;
+    /// sections outside it have no effect.
+    pub effects: EffectSections,
 }
 
 #[cfg(test)]
@@ -100,7 +196,7 @@ mod tests {
     }
 
     fn range(start: u64, end: u64, b: &AudioBuffer) -> Result<(usize, usize), AudioError> {
-        TrimRange::new(Millis::new(start), Millis::new(end), b)
+        SourceRange::new(Millis::new(start), Millis::new(end), b)
             .map(|r| (r.start().get(), r.end().get()))
     }
 
@@ -130,12 +226,62 @@ mod tests {
     #[test]
     fn whole_and_len() {
         let b = mono(800, 8_000);
-        assert_eq!(TrimRange::whole(&b).len(), Frames::new(800));
+        assert_eq!(SourceRange::whole(&b).len(), Frames::new(800));
         assert_eq!(
-            TrimRange::new(Millis::new(10), Millis::new(20), &b)
+            SourceRange::new(Millis::new(10), Millis::new(20), &b)
                 .unwrap()
                 .len(),
             Frames::new(80)
         );
+    }
+
+    fn request(start: u64, end: u64) -> SectionRequest {
+        SectionRequest {
+            start: Millis::new(start),
+            end: Millis::new(end),
+            high_pass_hz: Some(100.0),
+            noise_gate_db: None,
+        }
+    }
+
+    #[test]
+    fn effect_sections_are_sorted_and_may_touch() {
+        let b = mono(8_000, 8_000);
+        let s = EffectSections::new(&[request(500, 900), request(0, 500)], &b).unwrap();
+        let starts: Vec<usize> = s.active().map(|s| s.range.start().get()).collect();
+        assert_eq!(starts, vec![0, 4_000]);
+    }
+
+    #[test]
+    fn overlapping_or_invalid_sections_are_rejected() {
+        let b = mono(8_000, 8_000);
+        for bad in [
+            vec![request(0, 500), request(499, 900)],
+            vec![request(0, 1_001)],
+            vec![request(10, 10)],
+            vec![SectionRequest {
+                high_pass_hz: Some(5_000.0), // above 0.45 × 8 kHz
+                ..request(0, 10)
+            }],
+        ] {
+            assert!(
+                matches!(
+                    EffectSections::new(&bad, &b),
+                    Err(AudioError::InvalidFilterSettings { .. })
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sections_without_effects_are_not_active() {
+        let b = mono(8_000, 8_000);
+        let empty = SectionRequest {
+            high_pass_hz: None,
+            ..request(0, 10)
+        };
+        let s = EffectSections::new(&[empty], &b).unwrap();
+        assert_eq!(s.active().count(), 0);
     }
 }

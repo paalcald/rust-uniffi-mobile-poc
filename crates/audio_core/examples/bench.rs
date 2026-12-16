@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use audio_core::{AudioTrack, HighPassSettings, NoiseGateSettings, OutputFormat};
+use audio_core::{AudioTrack, EffectSection, HighPassSettings, NoiseGateSettings, OutputFormat};
 
 struct Input {
     name: &'static str,
@@ -97,9 +97,13 @@ fn main() {
 
         let render = |hp_on: bool, gate_on: bool| {
             track.set_trim(start, end).unwrap();
-            track.set_high_pass(if hp_on { hp } else { None }).unwrap();
             track
-                .set_noise_gate(if gate_on { gate } else { None })
+                .set_effect_sections(vec![EffectSection {
+                    start_ms: 0,
+                    end_ms: full_ms,
+                    high_pass: if hp_on { hp } else { None },
+                    noise_gate: if gate_on { gate } else { None },
+                }])
                 .unwrap();
             measure(iterations, || {
                 track

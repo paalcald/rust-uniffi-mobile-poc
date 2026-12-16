@@ -51,9 +51,8 @@ fn complete_edit_preview_export_workflow() {
 
     // 3. Edit and render a preview (same call the apps make).
     track.set_trim(500, 3_500).unwrap();
-    track
-        .set_high_pass(Some(HighPassSettings { cutoff_hz: 100.0 }))
-        .unwrap();
+    let high_pass = Some(HighPassSettings { cutoff_hz: 100.0 });
+    set_effects(&track, high_pass, None).unwrap();
     let preview = tmp_path(&dir, "preview.wav");
     let p1 = track
         .render_to_file(preview.to_str().unwrap().into(), OutputFormat::MatchSource)
@@ -64,11 +63,10 @@ fn complete_edit_preview_export_workflow() {
     );
 
     // 4. Re-edit (enable the gate) and preview again, overwriting the old preview.
-    track
-        .set_noise_gate(Some(NoiseGateSettings {
-            threshold_db: -45.0,
-        }))
-        .unwrap();
+    let gate = Some(NoiseGateSettings {
+        threshold_db: -45.0,
+    });
+    set_effects(&track, high_pass, gate).unwrap();
     let p2 = track
         .render_to_file(preview.to_str().unwrap().into(), OutputFormat::MatchSource)
         .unwrap();

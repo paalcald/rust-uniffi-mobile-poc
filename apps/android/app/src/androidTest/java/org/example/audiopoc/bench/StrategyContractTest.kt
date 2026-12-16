@@ -9,6 +9,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.example.audiocore.AudioException
+import org.example.audiocore.EffectSection
 import org.example.audiocore.HighPassSettings
 import org.example.audiocore.NoiseGateSettings
 import org.example.audiocore.OutputFormat
@@ -47,8 +48,13 @@ class StrategyContractTest {
     @Test fun everyStrategyRendersTheSameBytesAsTheBaseline() = runBlocking {
         val track = BenchFixtures.track(dir, "src.wav", 2.0)
         track.setTrim(250uL, 1_750uL)
-        track.setHighPass(HighPassSettings(120f))
-        track.setNoiseGate(NoiseGateSettings(-40f))
+        // Two sections, one starting inside the trim: exercises the crossfade too.
+        track.setEffectSections(
+            listOf(
+                EffectSection(0uL, 1_000uL, highPass = HighPassSettings(120f)),
+                EffectSection(1_000uL, 2_000uL, noiseGate = NoiseGateSettings(-40f)),
+            ),
+        )
         val baseline = File(dir, "baseline.wav")
         track.renderToFile(baseline.path, OutputFormat.PCM24)
         for (s in strategies) {

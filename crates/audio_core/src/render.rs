@@ -1,9 +1,11 @@
 //! The single render path shared by preview and export.
 //!
-//! Fixed processing order: **trim → high-pass → noise gate → WAV export**
-//! (16- or 24-bit PCM).
-//! Filters start from zero state at the first trimmed frame. Audio before the
-//! trim start does not influence the output.
+//! Fixed processing order: **trim → effect sections (each: high-pass →
+//! noise gate) → WAV export** (16- or 24-bit PCM).
+//! Sections live on the source timeline; the trim only decides which part
+//! is rendered. Filter state starts from zero within the trimmed range
+//! (see [`crate::dsp::sections`] for warm-up and crossfades), so audio before
+//! the trim start does not influence the output.
 //!
 //! Rendering streams the trimmed region through the filters in fixed-size
 //! chunks, so peak extra memory is one chunk (about 32 KiB), not a copy of
@@ -13,8 +15,8 @@ use std::path::Path;
 
 use crate::audio::buffer::AudioBuffer;
 use crate::audio::wav::{PcmBits, PcmWriter};
-use crate::dsp::{high_pass::HighPass, noise_gate::NoiseGate};
-use crate::edit::settings::{EditSettings, TrimRange};
+use crate::dsp::sections::SectionMixer;
+use crate::edit::settings::{EditSettings, SourceRange};
 use crate::error::AudioError;
 use crate::units::{Frames, Millis};
 
@@ -53,12 +55,9 @@ pub(crate) fn render_to_file(
     on_progress: OnProgress<'_>,
 ) -> Result<Rendered, AudioError> {
     let (channels, rate) = (source.channels(), source.rate());
-    let range = settings.trim.unwrap_or_else(|| TrimRange::whole(source));
+    let range = settings.trim.unwrap_or_else(|| SourceRange::whole(source));
 
-    let mut high_pass = settings.high_pass.map(|c| HighPass::new(c, channels));
-    let mut gate = settings
-        .noise_gate
-        .map(|t| NoiseGate::new(t, rate, channels));
+    let mut effects = SectionMixer::new(&settings.effects, range, rate, channels);
 
     let mut writer = PcmWriter::create(output, channels, rate, bits)?;
     let chunk_len = channels.samples_in(CHUNK_FRAMES);
@@ -68,12 +67,7 @@ pub(crate) fn render_to_file(
     for src in source.samples_in(range).chunks(chunk_len) {
         let buf = &mut chunk[..src.len()];
         buf.copy_from_slice(src);
-        if let Some(hp) = &mut high_pass {
-            hp.process(buf);
-        }
-        if let Some(g) = &mut gate {
-            g.process(buf);
-        }
+        effects.process(Frames::new(range.start().get() + done.get()), src, buf);
         writer.write(buf)?;
         done = Frames::new(done.get() + src.len() / channels.count());
         if on_progress(done, total) == Flow::Cancel {
