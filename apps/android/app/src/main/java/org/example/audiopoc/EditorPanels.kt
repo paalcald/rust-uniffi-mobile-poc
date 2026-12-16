@@ -135,7 +135,7 @@ fun WaveformCard(
                     Tool.CUT -> if (editing.canCut) {
                         "Tap to split the track · tap a cut to remove it"
                     } else {
-                        "At most ${Screen.Editing.MAX_SECTIONS} sections · tap a cut to remove it"
+                        "At most ${editing.maxSections} sections · tap a cut to remove it"
                     }
                 },
                 style = MaterialTheme.typography.bodySmall,

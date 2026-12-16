@@ -9,6 +9,7 @@ import org.example.audiocore.HighPassSettings
 import org.example.audiocore.NoiseGateSettings
 import org.example.audiocore.OutputFormat
 import org.example.audiocore.coreVersion
+import org.example.audiocore.maxEffectSections
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -91,6 +92,17 @@ class AudioCoreBindingsTest {
             assertThrows(AudioException.OutputWriteFailed::class.java) {
                 t.renderToFile(File(dir, "no/such/dir/o.wav").path, OutputFormat.PCM16)
             }
+        }
+    }
+
+    @Test fun sectionLimitComesFromRustAndIsEnforcedThere() {
+        val max = maxEffectSections().toInt()
+        val src = wav("many.wav", 1, 48_000, 16, TestWav.sine(440.0, 0.5, (max + 1) / 1000.0 + 0.1, 48_000, 16, channels = 1))
+        val gate = NoiseGateSettings(-40f)
+        fun sections(n: Int) = List(n) { EffectSection(it.toULong(), it.toULong() + 1uL, noiseGate = gate) }
+        AudioTrack.load(src.absolutePath).use { t ->
+            t.setEffectSections(sections(max))
+            assertThrows(AudioException.InvalidFilterSettings::class.java) { t.setEffectSections(sections(max + 1)) }
         }
     }
 

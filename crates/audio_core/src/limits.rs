@@ -24,9 +24,12 @@ pub const HIGH_PASS_MAX_NYQUIST_FRACTION: f32 = 0.9;
 pub const NOISE_GATE_MIN_DB: f32 = -96.0;
 pub const NOISE_GATE_MAX_DB: f32 = 0.0;
 
-/// Most effect sections one track can hold. Each active section runs its
-/// own filter chain, so this bounds the render cost.
-pub const MAX_EFFECT_SECTIONS: usize = 64;
+/// Most effect sections one track can hold. Sections never overlap, but
+/// each active one also filters a 500 ms warm-up (`WARMUP_MS`) of
+/// audio before it, so a render costs at most the clip plus this many
+/// warm-ups (about 8.5 minutes of extra filtering at 1024). The cap keeps
+/// a caller from making one render arbitrarily expensive.
+pub const MAX_EFFECT_SECTIONS: usize = 1024;
 
 /// Most buckets [`crate::AudioTrack::waveform`] returns: more than any
 /// screen is wide in pixels, so a waveform never needs more.
