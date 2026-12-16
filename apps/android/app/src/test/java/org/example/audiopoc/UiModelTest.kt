@@ -16,7 +16,7 @@ class UiModelTest {
     private val info = TrackInfo(4_000uL, 48_000u, 2u, 192_000uL, 24u, false)
     private val render = RenderInfo("/p", 4_000uL, 48_000u, 2u, 192_000uL, 24u, 0uL)
     private val rendered = Rendered(render, 5, Waveform(listOf(-0.5f), listOf(0.5f)))
-    private val editing = Screen.Editing("a.wav", info, Waveform(emptyList(), emptyList()))
+    private val editing = Screen.Editing("a.wav", info, Waveform(emptyList(), emptyList()), maxSections = 8)
 
     private val gate = Effects(gate = true, thresholdDb = -40f)
 
@@ -44,14 +44,14 @@ class UiModelTest {
     }
 
     @Test fun cuttingStopsAtTheSectionLimitThatRustAccepts() {
-        val full = editing.cutAt(*LongArray(Screen.Editing.MAX_SECTIONS - 1) { 50L * (it + 1) })
-        assertEquals(Screen.Editing.MAX_SECTIONS, full.sections.size)
+        val full = editing.cutAt(*LongArray(7) { 400L * (it + 1) })
+        assertEquals(8, full.sections.size)
         assertFalse(full.canCut)
         assertSame(full, full.tap(3_500, 20))
         // Removing a cut is still allowed, and makes room again.
-        val less = full.tap(50, 20)
+        val less = full.tap(400, 20)
         assertTrue(less.canCut)
-        assertEquals(Screen.Editing.MAX_SECTIONS - 1, less.sections.size)
+        assertEquals(7, less.sections.size)
     }
 
     @Test fun selectToolSelectsTheTappedSection() {

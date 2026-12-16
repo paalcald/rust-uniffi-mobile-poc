@@ -27,6 +27,13 @@ pub fn max_input_file_bytes() -> u64 {
     crate::limits::MAX_INPUT_FILE_BYTES
 }
 
+/// The most sections [`AudioTrack::set_effect_sections`] accepts. Apps can
+/// stop the user from cutting further instead of failing the render.
+#[uniffi::export]
+pub fn max_effect_sections() -> u32 {
+    crate::limits::MAX_EFFECT_SECTIONS as u32
+}
+
 /// Metadata of a loaded source track.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TrackInfo {

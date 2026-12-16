@@ -85,6 +85,8 @@ sealed interface Screen {
         val fileName: String,
         val info: TrackInfo,
         val waveform: Waveform,
+        /** The most sections Rust accepts (`maxEffectSections()`); the cut tool stops there. */
+        val maxSections: Int,
         val clip: Span = Span(0, info.durationMs.toLong()),
         /** Sorted cut positions, strictly inside the track. */
         val cuts: List<Long> = emptyList(),
@@ -104,8 +106,8 @@ sealed interface Screen {
 
         val selectedEffects: Effects get() = effects[selected]
 
-        /** False once there are [MAX_SECTIONS] sections: Rust accepts no more. */
-        val canCut: Boolean get() = sections.size < MAX_SECTIONS
+        /** False once there are [maxSections] sections: Rust accepts no more. */
+        val canCut: Boolean get() = sections.size < maxSections
 
         fun renderSpec(): RenderSpec = RenderSpec(
             clip = clip,
@@ -214,9 +216,6 @@ sealed interface Screen {
         companion object {
             /** The shortest clip the handles allow. Rust needs at least one frame; 10 ms keeps both handles grabbable. */
             const val MIN_CLIP_MS = 10L
-
-            /** Rust's `MAX_EFFECT_SECTIONS`; every section may carry effects. */
-            const val MAX_SECTIONS = 64
         }
     }
 }

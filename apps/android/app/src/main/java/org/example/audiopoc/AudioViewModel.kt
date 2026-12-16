@@ -20,6 +20,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.example.audiocore.AudioException
+import org.example.audiocore.maxEffectSections
 import org.example.audiocore.AudioTrack
 import org.example.audiocore.EffectSection
 import org.example.audiocore.HighPassSettings
@@ -107,7 +108,7 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
         track?.close()
         track = newTrack
         previewFile.delete()
-        Outcome(apply = { it.copy(screen = Screen.Editing(name, info, waveform)) })
+        Outcome(apply = { it.copy(screen = Screen.Editing(name, info, waveform, maxEffectSections().toInt())) })
     }
 
     fun renderPreview() = runOperation("Rendering preview…") { renderPreviewOutcome(playAfter = false) }
