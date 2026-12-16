@@ -7,6 +7,7 @@ mod api;
 mod audio;
 mod dsp;
 mod edit;
+mod engine;
 mod error;
 pub mod limits;
 mod render;
@@ -16,6 +17,7 @@ pub use api::{
     AudioTrack, HighPassSettings, NoiseGateSettings, OutputFormat, RenderInfo, TrackInfo,
     core_version, max_input_file_bytes,
 };
+pub use engine::{AudioEngine, EngineError, JobId, RenderListener};
 pub use error::AudioError;
 
 uniffi::setup_scaffolding!();
