@@ -17,11 +17,51 @@ use crate::audio::buffer::AudioBuffer;
 use crate::error::AudioError;
 use crate::limits;
 
+/// How the source file stored its samples. Used to resolve "match source"
+/// output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Encoding {
+    pub bits: u16,
+    pub float: bool,
+}
+
+/// Output sample formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PcmBits {
+    Sixteen,
+    TwentyFour,
+}
+
+impl PcmBits {
+    pub fn bits(self) -> u16 {
+        match self {
+            PcmBits::Sixteen => 16,
+            PcmBits::TwentyFour => 24,
+        }
+    }
+
+    /// The output format that keeps the source's resolution: 8- and 16-bit
+    /// integer sources give 16-bit output, and 24/32-bit integer or float
+    /// sources give 24-bit output.
+    pub fn matching(source: Encoding) -> Self {
+        if !source.float && source.bits <= 16 {
+            PcmBits::Sixteen
+        } else {
+            PcmBits::TwentyFour
+        }
+    }
+}
+
 /// Opens, validates and fully decodes a WAV file.
-pub(crate) fn read(path: &str) -> Result<AudioBuffer, AudioError> {
+pub(crate) fn read(path: &str) -> Result<(AudioBuffer, Encoding), AudioError> {
     let reader = hound::WavReader::open(path).map_err(|e| AudioError::from_read(e, path))?;
     let frames = validate(&reader)?;
-    decode(reader, frames)
+    let spec = reader.spec();
+    let encoding = Encoding {
+        bits: spec.bits_per_sample,
+        float: spec.sample_format == hound::SampleFormat::Float,
+    };
+    Ok((decode(reader, frames)?, encoding))
 }
 
 /// Checks the header against the supported contract and limits. Returns the
@@ -164,7 +204,14 @@ mod tests {
         }
         w.finalize().unwrap();
 
-        let b = read(&p).unwrap();
+        let (b, enc) = read(&p).unwrap();
+        assert_eq!(
+            enc,
+            Encoding {
+                bits: 16,
+                float: false
+            }
+        );
         assert_eq!(b.channels(), 2);
         assert_eq!(b.frames(), 2);
         assert_eq!(b.samples()[0], -1.0);
@@ -182,7 +229,7 @@ mod tests {
             w.write_sample(min).unwrap();
             w.write_sample(max).unwrap();
             w.finalize().unwrap();
-            let b = read(&p).unwrap();
+            let (b, _) = read(&p).unwrap();
             assert_eq!(b.samples()[0], -1.0, "{bits}-bit min");
             assert!(
                 b.samples()[1] > 0.99 && b.samples()[1] < 1.0,
@@ -217,31 +264,41 @@ mod tests {
             w.write_sample(s).unwrap();
         }
         w.finalize().unwrap();
-        assert_eq!(read(&p).unwrap().samples(), &[0.25, -0.75, 1.5]);
+        let (b, enc) = read(&p).unwrap();
+        assert_eq!(
+            enc,
+            Encoding {
+                bits: 32,
+                float: true
+            }
+        );
+        assert_eq!(b.samples(), &[0.25, -0.75, 1.5]);
     }
 }
 
-/// Streaming WAV writer. Output format: **16-bit PCM WAV**.
+/// Streaming WAV writer for **16- or 24-bit PCM WAV**.
 ///
-/// Conversion: `round(x × 32768)` saturated to `[-32768, 32767]`, with no
-/// dither. 16-bit input therefore round-trips bit-exactly. Samples outside
-/// [-1.0, 1.0] (or NaN) are clamped and counted.
+/// Conversion: `round(x × 2^(bits-1))` saturated to the integer range, with
+/// no dither. Input at the same bit depth therefore round-trips bit-exactly.
+/// Samples outside [-1.0, 1.0] (or NaN) are clamped and counted.
 ///
-/// Data goes to a temporary sibling file that [`Pcm16Writer::finish`] syncs
+/// Data goes to a temporary sibling file that [`PcmWriter::finish`] syncs
 /// and renames over the target. A failed or abandoned render never leaves a
 /// half-written WAV behind and never touches an existing file at the target.
-pub(crate) struct Pcm16Writer {
+pub(crate) struct PcmWriter {
     writer: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>,
+    bits: PcmBits,
     tmp: std::path::PathBuf,
     target: std::path::PathBuf,
     clipped: u64,
 }
 
-impl Pcm16Writer {
+impl PcmWriter {
     pub fn create(
         target: &std::path::Path,
         channels: u16,
         sample_rate_hz: u32,
+        bits: PcmBits,
     ) -> Result<Self, AudioError> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -260,11 +317,12 @@ impl Pcm16Writer {
         let spec = hound::WavSpec {
             channels,
             sample_rate: sample_rate_hz,
-            bits_per_sample: 16,
+            bits_per_sample: bits.bits(),
             sample_format: hound::SampleFormat::Int,
         };
         let mut this = Self {
             writer: None,
+            bits,
             tmp,
             target: target.to_owned(),
             clipped: 0,
@@ -281,7 +339,11 @@ impl Pcm16Writer {
             if !(-1.0..=1.0).contains(&x) {
                 self.clipped += 1;
             }
-            if let Err(e) = w.write_sample(to_i16(x)) {
+            let result = match self.bits {
+                PcmBits::Sixteen => w.write_sample(to_i16(x)),
+                PcmBits::TwentyFour => w.write_sample(to_i24(x)),
+            };
+            if let Err(e) = result {
                 return Err(self.fail("write", &e));
             }
         }
@@ -307,7 +369,7 @@ impl Pcm16Writer {
     }
 }
 
-impl Drop for Pcm16Writer {
+impl Drop for PcmWriter {
     /// Removes the temporary file unless `finish` moved it into place.
     fn drop(&mut self) {
         drop(self.writer.take());
@@ -319,8 +381,12 @@ impl Drop for Pcm16Writer {
 
 /// Writes a whole buffer. Test convenience.
 #[cfg(test)]
-pub(crate) fn write_pcm16(path: &std::path::Path, buf: &AudioBuffer) -> Result<u64, AudioError> {
-    let mut w = Pcm16Writer::create(path, buf.channels(), buf.sample_rate_hz())?;
+pub(crate) fn write_pcm(
+    path: &std::path::Path,
+    buf: &AudioBuffer,
+    bits: PcmBits,
+) -> Result<u64, AudioError> {
+    let mut w = PcmWriter::create(path, buf.channels(), buf.sample_rate_hz(), bits)?;
     w.write(buf.samples())?;
     w.finish()
 }
@@ -328,6 +394,13 @@ pub(crate) fn write_pcm16(path: &std::path::Path, buf: &AudioBuffer) -> Result<u
 fn to_i16(x: f32) -> i16 {
     // NaN saturates to 0 through `as`. The bounds keep ±inf finite.
     (x * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16
+}
+
+fn to_i24(x: f32) -> i32 {
+    // In f64: 2^23 × x is exact, and the 24-bit bounds are representable.
+    // NaN saturates to 0 through `as`.
+    const FULL: f64 = 8_388_608.0; // 2^23
+    (f64::from(x) * FULL).round().clamp(-FULL, FULL - 1.0) as i32
 }
 
 #[cfg(test)]
@@ -346,12 +419,58 @@ mod write_tests {
     }
 
     #[test]
+    fn conversion_24bit_saturates_and_handles_nan() {
+        assert_eq!(to_i24(0.0), 0);
+        assert_eq!(to_i24(-1.0), -8_388_608);
+        assert_eq!(to_i24(1.0), 8_388_607);
+        assert_eq!(to_i24(3.0), 8_388_607);
+        assert_eq!(to_i24(f32::NEG_INFINITY), -8_388_608);
+        assert_eq!(to_i24(f32::NAN), 0);
+        assert_eq!(to_i24(0.5), 4_194_304);
+        // Smallest 24-bit step survives.
+        assert_eq!(to_i24(1.0 / 8_388_608.0), 1);
+    }
+
+    #[test]
+    fn writes_24bit_header_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("o24.wav");
+        let vals = [-1.0, 0.5, 1.0 / 8_388_608.0, -3.0 / 8_388_608.0];
+        let b = AudioBuffer::new(vals.to_vec(), 2, 96_000);
+        assert_eq!(write_pcm(&p, &b, PcmBits::TwentyFour).unwrap(), 0);
+        let spec = hound::WavReader::open(&p).unwrap().spec();
+        assert_eq!(
+            (spec.bits_per_sample, spec.sample_format),
+            (24, hound::SampleFormat::Int)
+        );
+        let (back, enc) = read(p.to_str().unwrap()).unwrap();
+        assert_eq!(
+            enc,
+            Encoding {
+                bits: 24,
+                float: false
+            }
+        );
+        assert_eq!(back.samples(), &vals);
+    }
+
+    #[test]
+    fn matching_output_format() {
+        let m = |bits, float| PcmBits::matching(Encoding { bits, float });
+        assert_eq!(m(8, false), PcmBits::Sixteen);
+        assert_eq!(m(16, false), PcmBits::Sixteen);
+        assert_eq!(m(24, false), PcmBits::TwentyFour);
+        assert_eq!(m(32, false), PcmBits::TwentyFour);
+        assert_eq!(m(32, true), PcmBits::TwentyFour);
+    }
+
+    #[test]
     fn writes_and_counts_clipping() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("o.wav");
         let b = AudioBuffer::new(vec![0.5, -2.0, 0.25, f32::NAN], 2, 8_000);
-        assert_eq!(write_pcm16(&p, &b).unwrap(), 2);
-        let back = read(p.to_str().unwrap()).unwrap();
+        assert_eq!(write_pcm(&p, &b, PcmBits::Sixteen).unwrap(), 2);
+        let (back, _) = read(p.to_str().unwrap()).unwrap();
         assert_eq!(back.samples(), &[0.5, -1.0, 0.25, 0.0]);
         // No temporary files left behind.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -362,7 +481,7 @@ mod write_tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("o.wav");
         std::fs::write(&p, b"previous").unwrap();
-        let mut w = Pcm16Writer::create(&p, 1, 8_000).unwrap();
+        let mut w = PcmWriter::create(&p, 1, 8_000, PcmBits::TwentyFour).unwrap();
         w.write(&[0.1, 0.2]).unwrap();
         drop(w);
         assert_eq!(std::fs::read(&p).unwrap(), b"previous");
@@ -372,7 +491,12 @@ mod write_tests {
     #[test]
     fn missing_directory_is_output_write_failed() {
         let b = AudioBuffer::new(vec![0.0], 1, 8_000);
-        let err = write_pcm16(std::path::Path::new("/no/such/dir/o.wav"), &b).unwrap_err();
+        let err = write_pcm(
+            std::path::Path::new("/no/such/dir/o.wav"),
+            &b,
+            PcmBits::Sixteen,
+        )
+        .unwrap_err();
         assert!(matches!(err, AudioError::OutputWriteFailed { .. }));
     }
 }

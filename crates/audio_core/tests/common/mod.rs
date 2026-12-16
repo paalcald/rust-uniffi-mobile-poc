@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use audio_core::{AudioError, AudioTrack};
+use audio_core::{AudioError, AudioTrack, OutputFormat};
 use hound::{SampleFormat, WavSpec, WavWriter};
 
 pub fn spec16(channels: u16, sample_rate: u32) -> WavSpec {
@@ -65,7 +65,7 @@ pub fn load(p: &Path) -> Result<Arc<AudioTrack>, AudioError> {
 /// Renders the track and reads the output back as interleaved i16.
 pub fn render_i16(track: &AudioTrack, out: &Path) -> (audio_core::RenderInfo, WavSpec, Vec<i16>) {
     let info = track
-        .render_to_file(out.to_str().unwrap().to_owned())
+        .render_to_file(out.to_str().unwrap().to_owned(), OutputFormat::Pcm16)
         .unwrap();
     let mut r = hound::WavReader::open(out).unwrap();
     let spec = r.spec();
@@ -120,4 +120,33 @@ pub fn tone_magnitude(
 pub fn render_f32(track: &AudioTrack, out: &Path) -> Vec<f32> {
     let (_, _, s) = render_i16(track, out);
     s.into_iter().map(|v| f32::from(v) / 32_768.0).collect()
+}
+
+/// Writes interleaved integer samples at any supported bit depth.
+pub fn write_int(path: &Path, channels: u16, sample_rate: u32, bits: u16, samples: &[i32]) {
+    let spec = WavSpec {
+        channels,
+        sample_rate,
+        bits_per_sample: bits,
+        sample_format: SampleFormat::Int,
+    };
+    let mut w = WavWriter::create(path, spec).unwrap();
+    for &s in samples {
+        w.write_sample(s).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+/// Reads any integer WAV as (spec, samples as i32).
+pub fn read_int(path: &Path) -> (WavSpec, Vec<i32>) {
+    let mut r = hound::WavReader::open(path).unwrap();
+    let spec = r.spec();
+    (spec, r.samples::<i32>().map(Result::unwrap).collect())
+}
+
+/// A 24-bit ramp that uses the low byte (so 16-bit output would lose it).
+pub fn ramp24(frames: usize, channels: u16) -> Vec<i32> {
+    (0..frames * channels as usize)
+        .map(|i| ((i as i32 * 7_919) % 8_000_000) - 4_000_000)
+        .collect()
 }

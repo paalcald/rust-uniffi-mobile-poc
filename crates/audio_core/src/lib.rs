@@ -12,7 +12,8 @@ pub mod limits;
 mod render;
 
 pub use api::{
-    AudioTrack, HighPassSettings, NoiseGateSettings, RenderInfo, TrackInfo, core_version,
+    AudioTrack, HighPassSettings, NoiseGateSettings, OutputFormat, RenderInfo, TrackInfo,
+    core_version,
 };
 pub use error::AudioError;
 

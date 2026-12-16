@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::audio::buffer::AudioBuffer;
-use crate::audio::wav;
+use crate::audio::wav::{self, Encoding, PcmBits};
 use crate::dsp::{high_pass, noise_gate};
 use crate::edit::settings::{self, EditSettings};
 use crate::error::AudioError;
@@ -27,9 +27,24 @@ pub struct TrackInfo {
     pub channels: u8,
     /// Frames, where one frame is one sample for each channel.
     pub frame_count: u64,
+    /// Bit depth of the source file (8, 16, 24 or 32).
+    pub bits_per_sample: u8,
+    /// True for IEEE float sources (32-bit), false for integer PCM.
+    pub is_float: bool,
 }
 
-/// Result of a render. The output is always 16-bit PCM WAV.
+/// Output sample format for [`AudioTrack::render_to_file`]. All are PCM WAV
+/// without dither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OutputFormat {
+    /// Keeps the source resolution: 8/16-bit sources give 16-bit output, and
+    /// 24/32-bit integer or float sources give 24-bit output.
+    MatchSource,
+    Pcm16,
+    Pcm24,
+}
+
+/// Result of a render.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RenderInfo {
     pub output_path: String,
@@ -38,6 +53,8 @@ pub struct RenderInfo {
     pub sample_rate_hz: u32,
     pub channels: u8,
     pub frame_count: u64,
+    /// Bit depth actually written (16 or 24).
+    pub bits_per_sample: u8,
     /// Samples outside [-1.0, 1.0] that were clamped on export. 0 means no clipping.
     pub clipped_samples: u64,
 }
@@ -71,6 +88,7 @@ pub struct NoiseGateSettings {
 #[derive(Debug, uniffi::Object)]
 pub struct AudioTrack {
     source: AudioBuffer,
+    encoding: Encoding,
     /// Canonical path and file identity of the loaded file, used to refuse
     /// overwriting it.
     source_path: PathBuf,
@@ -84,11 +102,12 @@ impl AudioTrack {
     /// into memory. The file is not touched afterwards.
     #[uniffi::constructor]
     pub fn load(path: String) -> Result<Arc<Self>, AudioError> {
-        let source = wav::read(&path)?;
+        let (source, encoding) = wav::read(&path)?;
         let source_path = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path));
         let source_id = file_id(Path::new(&path));
         Ok(Arc::new(Self {
             source,
+            encoding,
             source_path,
             source_id,
             settings: Mutex::default(),
@@ -102,6 +121,9 @@ impl AudioTrack {
             // Validation guarantees 1..=2 channels.
             channels: self.source.channels() as u8,
             frame_count: self.source.frames() as u64,
+            // Validation guarantees 8..=32.
+            bits_per_sample: self.encoding.bits as u8,
+            is_float: self.encoding.float,
         }
     }
 
@@ -147,10 +169,14 @@ impl AudioTrack {
         Ok(())
     }
 
-    /// Renders the current edit to a new 16-bit PCM WAV at `output_path`,
-    /// replacing any existing file there except the source itself.
-    /// The parent directory must exist.
-    pub fn render_to_file(&self, output_path: String) -> Result<RenderInfo, AudioError> {
+    /// Renders the current edit to a new PCM WAV in `format` at
+    /// `output_path`, replacing any existing file there except the source
+    /// itself. The parent directory must exist.
+    pub fn render_to_file(
+        &self,
+        output_path: String,
+        format: OutputFormat,
+    ) -> Result<RenderInfo, AudioError> {
         let output = Path::new(&output_path);
         if self.is_source(output) {
             return Err(AudioError::OutputWriteFailed {
@@ -158,13 +184,19 @@ impl AudioTrack {
             });
         }
         let snapshot = self.settings().clone();
-        let r = render::render_to_file(&self.source, &snapshot, output)?;
+        let bits = match format {
+            OutputFormat::MatchSource => PcmBits::matching(self.encoding),
+            OutputFormat::Pcm16 => PcmBits::Sixteen,
+            OutputFormat::Pcm24 => PcmBits::TwentyFour,
+        };
+        let r = render::render_to_file(&self.source, &snapshot, output, bits)?;
         Ok(RenderInfo {
             output_path,
             duration_ms: r.duration_ms,
             sample_rate_hz: self.source.sample_rate_hz(),
             channels: self.source.channels() as u8,
             frame_count: r.frames as u64,
+            bits_per_sample: bits.bits() as u8,
             clipped_samples: r.clipped_samples,
         })
     }

@@ -1,6 +1,7 @@
 //! The single render path shared by preview and export.
 //!
-//! Fixed processing order: **trim → high-pass → noise gate → WAV export**.
+//! Fixed processing order: **trim → high-pass → noise gate → WAV export**
+//! (16- or 24-bit PCM).
 //! Filters start from zero state at the first trimmed frame. Audio before the
 //! trim start does not influence the output.
 //!
@@ -11,7 +12,7 @@
 use std::path::Path;
 
 use crate::audio::buffer::AudioBuffer;
-use crate::audio::wav::Pcm16Writer;
+use crate::audio::wav::{PcmBits, PcmWriter};
 use crate::dsp::{high_pass::HighPass, noise_gate::NoiseGate};
 use crate::edit::settings::EditSettings;
 use crate::error::AudioError;
@@ -31,6 +32,7 @@ pub(crate) fn render_to_file(
     source: &AudioBuffer,
     settings: &EditSettings,
     output: &Path,
+    bits: PcmBits,
 ) -> Result<Rendered, AudioError> {
     let ch = usize::from(source.channels());
     let rate = source.sample_rate_hz();
@@ -44,7 +46,7 @@ pub(crate) fn render_to_file(
         .noise_gate_db
         .map(|db| NoiseGate::new(db, rate, ch));
 
-    let mut writer = Pcm16Writer::create(output, source.channels(), rate)?;
+    let mut writer = PcmWriter::create(output, source.channels(), rate, bits)?;
     let mut chunk = vec![0.0f32; CHUNK_FRAMES * ch];
     for src in input.chunks(CHUNK_FRAMES * ch) {
         let buf = &mut chunk[..src.len()];

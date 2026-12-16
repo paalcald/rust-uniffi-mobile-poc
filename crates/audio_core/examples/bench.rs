@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use audio_core::{AudioTrack, HighPassSettings, NoiseGateSettings};
+use audio_core::{AudioTrack, HighPassSettings, NoiseGateSettings, OutputFormat};
 
 struct Input {
     name: &'static str,
@@ -102,7 +102,9 @@ fn main() {
                 .set_noise_gate(if gate_on { gate } else { None })
                 .unwrap();
             measure(iterations, || {
-                track.render_to_file(out_s.clone()).unwrap();
+                track
+                    .render_to_file(out_s.clone(), OutputFormat::Pcm16)
+                    .unwrap();
             })
         };
         let trim = render(false, false);

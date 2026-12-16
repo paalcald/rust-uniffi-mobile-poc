@@ -2,6 +2,7 @@ mod common;
 use common::*;
 
 use audio_core::AudioError;
+use audio_core::OutputFormat;
 
 #[test]
 fn untrimmed_render_round_trips_16bit_exactly_and_leaves_source_unchanged() {
@@ -32,7 +33,9 @@ fn rendered_file_loads_again_with_same_metadata() {
     let track = load(&src).unwrap();
     track.set_trim(100, 400).unwrap();
     let out = tmp_path(&dir, "out.wav");
-    let info = track.render_to_file(out.to_str().unwrap().into()).unwrap();
+    let info = track
+        .render_to_file(out.to_str().unwrap().into(), OutputFormat::Pcm16)
+        .unwrap();
     let reloaded = load(&out).unwrap().info();
     assert_eq!(reloaded.frame_count, info.frame_count);
     assert_eq!(reloaded.duration_ms, 300);
@@ -79,7 +82,7 @@ fn refuses_to_overwrite_source_under_any_name() {
         sym_link,
     ] {
         let err = track
-            .render_to_file(p.to_str().unwrap().into())
+            .render_to_file(p.to_str().unwrap().into(), OutputFormat::Pcm16)
             .unwrap_err();
         assert!(matches!(err, AudioError::OutputWriteFailed { .. }), "{p:?}");
     }
@@ -107,7 +110,7 @@ fn missing_output_directory_is_output_write_failed() {
     let track = load(&src).unwrap();
     let out = dir.path().join("nope/out.wav");
     assert!(matches!(
-        track.render_to_file(out.to_str().unwrap().into()),
+        track.render_to_file(out.to_str().unwrap().into(), OutputFormat::Pcm16),
         Err(AudioError::OutputWriteFailed { .. })
     ));
 }

@@ -2,7 +2,7 @@
 mod common;
 use common::*;
 
-use audio_core::{AudioError, HighPassSettings, NoiseGateSettings};
+use audio_core::{AudioError, HighPassSettings, NoiseGateSettings, OutputFormat};
 
 const RATE: u32 = 48_000;
 
@@ -155,7 +155,9 @@ fn combined_chain_output_is_finite_and_full_length() {
         }))
         .unwrap();
     let out = tmp_path(&dir, "o.wav");
-    let info = track.render_to_file(out.to_str().unwrap().into()).unwrap();
+    let info = track
+        .render_to_file(out.to_str().unwrap().into(), OutputFormat::Pcm16)
+        .unwrap();
     assert_eq!(info.frame_count, 72_000);
     assert_eq!(info.duration_ms, 1_500);
     assert_eq!(info.channels, 2);
