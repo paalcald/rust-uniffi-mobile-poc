@@ -15,8 +15,8 @@ mod render;
 mod units;
 
 pub use api::{
-    AudioTrack, HighPassSettings, NoiseGateSettings, OutputFormat, RenderInfo, TrackInfo,
-    core_version, max_input_file_bytes,
+    AudioTrack, EffectSection, HighPassSettings, NoiseGateSettings, OutputFormat, RenderInfo,
+    TrackInfo, Waveform, core_version, max_input_file_bytes,
 };
 pub use api_async::RenderProgressListener;
 pub use engine::{AudioEngine, EngineError, JobId, RenderListener};

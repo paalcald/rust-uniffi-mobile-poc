@@ -4,6 +4,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.example.audiocore.AudioException
 import org.example.audiocore.AudioTrack
+import org.example.audiocore.EffectSection
 import org.example.audiocore.HighPassSettings
 import org.example.audiocore.NoiseGateSettings
 import org.example.audiocore.OutputFormat
@@ -73,8 +74,17 @@ class AudioCoreBindingsTest {
         AudioTrack.load(ok.path).use { t ->
             val e = assertThrows(AudioException.InvalidTrimRange::class.java) { t.setTrim(500uL, 2_000uL) }
             assertTrue(e.detail.contains("past the track end"))
-            assertThrows(AudioException.InvalidFilterSettings::class.java) { t.setHighPass(HighPassSettings(5f)) }
-            assertThrows(AudioException.InvalidFilterSettings::class.java) { t.setNoiseGate(NoiseGateSettings(10f)) }
+            assertThrows(AudioException.InvalidFilterSettings::class.java) {
+                t.setEffectSections(listOf(EffectSection(0uL, 500uL, highPass = HighPassSettings(5f))))
+            }
+            assertThrows(AudioException.InvalidFilterSettings::class.java) {
+                t.setEffectSections(listOf(EffectSection(0uL, 500uL, noiseGate = NoiseGateSettings(10f))))
+            }
+            val overlap = assertThrows(AudioException.InvalidFilterSettings::class.java) {
+                val gate = NoiseGateSettings(-40f)
+                t.setEffectSections(listOf(EffectSection(0uL, 600uL, noiseGate = gate), EffectSection(500uL, 900uL, noiseGate = gate)))
+            }
+            assertTrue(overlap.detail, overlap.detail.contains("overlap"))
             assertThrows(AudioException.OutputWriteFailed::class.java) {
                 t.renderToFile(ok.path, OutputFormat.MATCH_SOURCE)
             }
@@ -113,14 +123,31 @@ class AudioCoreBindingsTest {
         val src = wav("t.wav", 2, 48_000, 16, TestWav.sine(440.0, 0.5, 2.0, 48_000, 16))
         AudioTrack.load(src.path).use { t ->
             t.setTrim(250uL, 1_250uL)
-            t.setHighPass(HighPassSettings(80f))
-            t.setNoiseGate(NoiseGateSettings(-50f))
+            t.setEffectSections(
+                listOf(
+                    EffectSection(0uL, 500uL, highPass = HighPassSettings(80f)),
+                    EffectSection(500uL, 2_000uL, noiseGate = NoiseGateSettings(-50f)),
+                ),
+            )
             val r = t.renderToFile(File(dir, "o.wav").path, OutputFormat.PCM16)
             assertEquals(48_000uL, r.frameCount)
             assertEquals(1_000uL, r.durationMs)
             assertEquals(0uL, r.clippedSamples)
             t.clearTrim()
             assertEquals(96_000uL, t.renderToFile(File(dir, "o.wav").path, OutputFormat.PCM16).frameCount)
+        }
+    }
+
+    @Test fun waveformSummaryCrossesTheBoundary() {
+        // 1 s mono: 0.5 s silence, then a ±0.5 square wave.
+        val samples = IntArray(8_000) { i -> if (i < 4_000) 0 else if (i % 2 == 0) 16_384 else -16_384 }
+        AudioTrack.load(wav("w.wav", 1, 8_000, 16, samples).path).use { t ->
+            val w = t.waveform(4u)
+            assertEquals(listOf(0f, 0f, -0.5f, -0.5f), w.mins)
+            assertEquals(listOf(0f, 0f, 0.5f, 0.5f), w.maxs)
+            // Clamped, not rejected: never more buckets than frames.
+            assertEquals(8_000, t.waveform(UInt.MAX_VALUE).mins.size)
+            assertEquals(1, t.waveform(0u).maxs.size)
         }
     }
 

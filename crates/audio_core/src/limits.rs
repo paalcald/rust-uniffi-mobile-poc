@@ -24,6 +24,14 @@ pub const HIGH_PASS_MAX_NYQUIST_FRACTION: f32 = 0.9;
 pub const NOISE_GATE_MIN_DB: f32 = -96.0;
 pub const NOISE_GATE_MAX_DB: f32 = 0.0;
 
+/// Most effect sections one track can hold. Each active section runs its
+/// own filter chain, so this bounds the render cost.
+pub const MAX_EFFECT_SECTIONS: usize = 64;
+
+/// Most buckets [`crate::AudioTrack::waveform`] returns: more than any
+/// screen is wide in pixels, so a waveform never needs more.
+pub const MAX_WAVEFORM_BUCKETS: u32 = 8_192;
+
 /// Largest source *file* worth staging for [`crate::AudioTrack::load`]. A
 /// stored sample is at most 4 bytes, the same as a decoded `f32`, so a valid
 /// file's audio data never exceeds [`MAX_DECODED_BYTES`]. The extra 16 MiB

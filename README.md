@@ -6,8 +6,8 @@ bindings that [UniFFI](https://mozilla.github.io/uniffi-rs/) generates. You
 write no JNI, no C headers and no hand-maintained glue.
 
 The example is a small audio editor core. It loads a WAV file, trims it,
-applies a high-pass filter and a noise gate, and renders a 16- or 24-bit WAV
-for preview and export. The audio domain is incidental. What matters is the
+applies a high-pass filter and a noise gate to chosen sections, and renders a
+16- or 24-bit WAV for preview and export. The audio domain is incidental. What matters is the
 shape: **real native work behind a small, typed API that each platform uses
 as if it were its own library.**
 
@@ -20,8 +20,8 @@ as if it were its own library.**
 
 | | Status |
 |---|---|
-| Rust core (decode, trim, filters, render; sync, async and event-loop APIs) | ✅ 102 tests |
-| Android app, through generated Kotlin | ✅ complete; renders via the async API; 21 JVM tests + 20 on-device tests, incl. end-to-end UI workflows |
+| Rust core (decode, trim, per-section filters, waveform, render; sync, async and event-loop APIs) | ✅ 122 tests |
+| Android app, through generated Kotlin | ✅ complete: Material 3 waveform editor; renders via the async API; 33 JVM tests + 22 on-device tests, incl. end-to-end UI workflows driven by touch |
 | Android build integration | ✅ Rust and bindings built by Gradle itself (no scripts) |
 | iOS | 🟡 Rust side and Swift bindings generate; the SwiftUI app still needs a Mac ([next steps](#ios-next-steps)) |
 
@@ -59,13 +59,16 @@ impl AudioTrack {
     pub fn load(path: String) -> Result<Arc<Self>, AudioError>;
     pub fn info(&self) -> TrackInfo;
     pub fn set_trim(&self, start_ms: u64, end_ms: u64) -> Result<(), AudioError>;
-    pub fn set_high_pass(&self, settings: Option<HighPassSettings>) -> Result<(), AudioError>;
-    pub fn set_noise_gate(&self, settings: Option<NoiseGateSettings>) -> Result<(), AudioError>;
+    pub fn set_effect_sections(&self, sections: Vec<EffectSection>) -> Result<(), AudioError>;
+    pub fn waveform(&self, buckets: u32) -> Waveform;
     pub fn render_to_file(&self, output_path: String, format: OutputFormat)
         -> Result<RenderInfo, AudioError>;
 }
 
+#[derive(uniffi::Record)] pub struct EffectSection { pub start_ms: u64, pub end_ms: u64,
+    pub high_pass: Option<HighPassSettings>, pub noise_gate: Option<NoiseGateSettings> }
 #[derive(uniffi::Record)] pub struct HighPassSettings { pub cutoff_hz: f32 }
+#[derive(uniffi::Record)] pub struct Waveform { pub mins: Vec<f32>, pub maxs: Vec<f32> }
 #[derive(uniffi::Enum)]   pub enum OutputFormat { MatchSource, Pcm16, Pcm24 }
 #[derive(uniffi::Error)]  pub enum AudioError { FileNotFound { detail: String }, InvalidTrimRange { detail: String }, /* … */ }
 ```
@@ -75,7 +78,7 @@ UniFFI turns that into this **Kotlin**, generated and used by the Android app:
 ```kotlin
 val track = AudioTrack.load(path)                 // throws AudioException.UnsupportedFormat, …
 track.setTrim(startMs = 500uL, endMs = 3_500uL)
-track.setHighPass(HighPassSettings(cutoffHz = 100f))
+track.setEffectSections(listOf(EffectSection(startMs = 0uL, endMs = 1_200uL, highPass = HighPassSettings(cutoffHz = 100f))))
 val result = track.renderToFile(outputPath, OutputFormat.MATCH_SOURCE)
 ```
 
@@ -85,7 +88,7 @@ isn't built yet:
 ```swift
 let track = try AudioTrack.load(path: path)       // throws AudioError.UnsupportedFormat, …
 try track.setTrim(startMs: 500, endMs: 3_500)
-try track.setHighPass(settings: HighPassSettings(cutoffHz: 100))
+try track.setEffectSections(sections: [EffectSection(startMs: 0, endMs: 1_200, highPass: HighPassSettings(cutoffHz: 100))])
 let result = try track.renderToFile(outputPath: outputPath, format: .matchSource)
 ```
 
@@ -107,9 +110,14 @@ impl AudioEngine {
 
 [docs/concurrency.md](docs/concurrency.md) compares the three shapes:
 threading, cancellation, progress, platform differences, and measurements.
+The demo app on this branch uses the synchronous API. The
+[`async-app`](https://github.com/paalcald/rust-uniffi-mobile-poc/tree/async-app)
+branch switches its renders to UniFFI async, with a progress bar and a
+Cancel button that stops the Rust work.
 
-Only paths, settings, metadata and results cross the boundary. Audio samples
-never do: they stay in Rust memory from decode to export.
+Only paths, settings, metadata, results and a small waveform summary (one
+min/max pair per pixel column) cross the boundary. Audio samples never do:
+they stay in Rust memory from decode to export.
 
 ## Architecture
 
@@ -180,9 +188,9 @@ typed tasks.
 
 | Suite | Runs on | Covers |
 |---|---|---|
-| Rust unit + integration (102) | desktop | Decoding of every supported format, bit-exact trims at five rates, the Butterworth response at four rates, gate timing, 16/24-bit output, a full load → edit → preview → export workflow, and the async and event-loop APIs (cancellation, progress, ordering, shutdown) |
-| Android JVM unit (21) | desktop | The screen's state machine (incl. render progress), input parsing, bounded file staging |
-| Android on-device (20) | emulator/device | The real native library through the generated Kotlin: every error type, a 24-bit bit-exact round trip, concurrent calls, and a contract test that every API shape (sync, async, event loop) renders identical bytes and cancels cleanly. Also the real UI end to end: pick → edit → preview → play → export, and cancelling a render |
+| Rust unit + integration (122) | desktop | Decoding of every supported format, bit-exact trims at five rates, the Butterworth response at four rates, gate timing, effects confined to their sections with click-free edges, waveform peaks, 16/24-bit output, a full load → edit → preview → export workflow, and the async and event-loop APIs (cancellation, progress, ordering, shutdown) |
+| Android JVM unit (33) | desktop | The screen's state machine (cuts, sections, clip handles, stale preview, render progress), input parsing, bounded file staging |
+| Android on-device (22) | emulator/device | The real native library through the generated Kotlin: every error type, a 24-bit bit-exact round trip, concurrent calls, and a contract test that every API shape (sync, async, event loop) renders identical bytes and cancels cleanly. Also the real UI end to end, driven by touch: pick → cut → effect on one section → clip → play → export, and cancelling a render |
 
 ```sh
 cd apps/android
@@ -202,8 +210,11 @@ cargo test                                   # the Rust core alone, no mobile to
 cd apps/android && ./gradlew installDebug    # Rust + bindings + app, onto a device/emulator
 ```
 
-Then pick any WAV file (≤ 60 s, mono or stereo), set a trim, enable the
-filters, and render, play or export. While a render runs, a progress bar and
+Then open any WAV file (≤ 60 s, mono or stereo). The app draws its
+waveform: split it with the scissors tool, tap a section to give it a
+high-pass filter or a noise gate, drag the handles (or "Keep only this") to
+set the clip, and press Play, which renders the preview in Rust and overlays
+the processed waveform, or Export. While a render runs, a progress bar and
 a Cancel button appear.
 
 ## iOS next steps

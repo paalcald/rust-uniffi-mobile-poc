@@ -12,14 +12,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.example.audiocore.AudioException
 import org.example.audiocore.AudioTrack
+import org.example.audiocore.EffectSection
 import org.example.audiocore.HighPassSettings
 import org.example.audiocore.NoiseGateSettings
 import org.example.audiocore.RenderInfo
@@ -43,13 +46,27 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
+    private val _playheadMs = MutableStateFlow<Long?>(null)
+
+    /** Position in the playing preview, in ms from its start; null when not playing. */
+    val playheadMs: StateFlow<Long?> = _playheadMs.asStateFlow()
+
     private val rust = Dispatchers.IO.limitedParallelism(1)
     @Volatile private var track: AudioTrack? = null
     private var player: MediaPlayer? = null
+    private var playheadJob: Job? = null
 
     private val files = WorkFiles(app)
     private val previewFile get() = files.preview
     private val exportFile get() = files.export
+
+    /**
+     * Waveform resolution: one bucket per pixel of the widest the waveform
+     * can be drawn (the display's longer side, for landscape). Asked once at
+     * load, so drawing never calls into Rust.
+     */
+    private val waveformBuckets: Int =
+        app.resources.displayMetrics.let { maxOf(it.widthPixels, it.heightPixels) }
 
     init {
         // A fresh ViewModel owns no track, preview or export, so files left
@@ -61,11 +78,17 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ---- form edits (UI thread) ---------------------------------------------
+    // ---- edits (UI thread) --------------------------------------------------
 
-    fun edit(change: (Form) -> Form) {
-        stopPlayback()
-        _state.update { s -> s.mapEditing { it.edit(change) } }
+    /** Applies an edit. Ignored while an operation runs; an edit that makes the preview stale also stops it playing. */
+    fun update(change: (Screen.Editing) -> Screen.Editing) {
+        _state.update { s -> if (s.canEdit) s.mapEditing(change) else s }
+        if (_state.value.editing?.preview !is Preview.Playing) releasePlayer()
+    }
+
+    /** The UI showed [shown]; clear it unless a newer message replaced it. */
+    fun messageShown(shown: Message) {
+        _state.update { if (it.message === shown) it.copy(message = null) else it }
     }
 
     // ---- operations ---------------------------------------------------------
@@ -82,28 +105,28 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
             staged.delete()
         }
         val info = newTrack.info()
+        val waveform = newTrack.waveform(waveformBuckets.toUInt())
         Log.i(TAG, "Loaded $name: $info")
         track?.close()
         track = newTrack
         previewFile.delete()
-        Outcome(Status.Info("Loaded $name"), apply = { it.copy(screen = Screen.Editing(name, info, Form.wholeTrack(info))) })
+        Outcome(apply = { it.copy(screen = Screen.Editing(name, info, waveform)) })
     }
 
-    fun renderPreview() = runOperation(
-        "Rendering preview…",
-        // A cancel can land after Rust finished writing: drop that file and
-        // the old preview with it, so "Cancelled" never leaves one playable.
-        onCancel = { s ->
-            previewFile.delete()
-            s.mapEditing { it.copy(preview = Preview.None) }
-        },
-    ) {
-        val (info, ms) = render(previewFile)
-        Log.i(TAG, "Preview rendered in $ms ms: $info")
-        Outcome(
-            Status.Info("Preview ready · " + FormInput.renderSummary(info, ms)),
-            apply = { s -> s.mapEditing { it.previewRendered(info) } },
-        )
+    fun renderPreview() = runOperation("Rendering preview…", onCancel = ::previewCancelled) {
+        renderPreviewOutcome(playAfter = false)
+    }
+
+    /** Play/Stop. A stale preview is rendered first, then played. */
+    fun togglePlayback() {
+        val editing = _state.value.editing ?: return
+        when (editing.preview) {
+            is Preview.Playing -> stopPlayback()
+            is Preview.Ready -> startPlayback()
+            Preview.None -> runOperation("Rendering preview…", onCancel = ::previewCancelled) {
+                renderPreviewOutcome(playAfter = true)
+            }
+        }
     }
 
     /**
@@ -113,8 +136,8 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun startExport() = runOperation("Rendering export…", onCancel = { s -> exportFile.delete(); s }) {
         val name = FormInput.exportName(_state.value.editing?.fileName)
-        val (info, ms) = render(exportFile)
-        Outcome(Status.Info("Rendered in $ms ms · choose where to save"), Operation.ExportReady(name, info))
+        val (info, _) = render(exportFile)
+        Outcome(next = Operation.ExportReady(name, info))
     }
 
     /** Export, step 2: the UI has opened the save dialog. */
@@ -129,7 +152,7 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
     fun exportDialogFailed(reason: String) {
         if (_state.value.operation !is Operation.ExportReady) return
         exportFile.delete()
-        _state.update { it.copy(operation = Operation.Idle, status = Status.Error("Can't open the save dialog: $reason")) }
+        _state.update { it.copy(operation = Operation.Idle, message = Message.Error("Can't open the save dialog: $reason")) }
     }
 
     /** Export, step 3a: the user chose a destination. */
@@ -141,7 +164,7 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
             // created the document, so remove it rather than leave it empty.
             val ctx = getApplication<Application>()
             runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, destination) }
-            _state.update { it.copy(status = Status.Error("Export was interrupted. Please export again.")) }
+            _state.update { it.copy(message = Message.Error("Export was interrupted. Please export again.")) }
             return
         }
         runOperation("Saving…", from = open) {
@@ -155,7 +178,7 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 exportFile.delete()
             }
-            Outcome(Status.Info("Exported " + FormInput.renderSummary(open.render, elapsedMs = null)))
+            Outcome(Message.Info("Exported " + FormInput.renderSummary(open.render)))
         }
     }
 
@@ -163,16 +186,12 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelExport() {
         if (_state.value.operation !is Operation.ExportDialogOpen) return
         exportFile.delete()
-        _state.update { it.copy(operation = Operation.Idle, status = Status.Info("Export cancelled")) }
+        _state.update { it.copy(operation = Operation.Idle, message = Message.Info("Export cancelled")) }
     }
 
-    fun togglePlayback() {
-        val editing = _state.value.editing ?: return
-        when (editing.preview) {
-            is Preview.Playing -> stopPlayback()
-            is Preview.Ready -> startPlayback()
-            Preview.None -> Unit
-        }
+    /** Stops the running render (only renders can be cancelled). */
+    fun cancelOperation() {
+        if (_state.value.operation is Operation.Rendering) current?.cancel()
     }
 
     // ---- internals ------------------------------------------------------------
@@ -195,76 +214,119 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
     /** The running operation's coroutine, so a render can be cancelled. */
     private var current: Job? = null
 
-    /** Stops the running render (only renders can be cancelled). */
-    fun cancelOperation() {
-        if (_state.value.operation is Operation.Rendering) current?.cancel()
+    /**
+     * A cancel can land after Rust finished writing: drop that file and the
+     * old preview with it, so "Cancelled" never leaves one playable.
+     */
+    private fun previewCancelled(s: UiState): UiState {
+        previewFile.delete()
+        return s.mapEditing { it.copy(preview = Preview.None) }
     }
 
     /**
-     * The result of an operation: the status to show, the operation that
-     * follows, and its change to the screen. Operations never update the
-     * state themselves: everything lands in one final update, so a
-     * cancellation either discards an outcome entirely or not at all.
+     * The result of an operation: the message to show, the operation that
+     * follows, its change to the screen (applied with them in one update),
+     * and an action to run on the UI thread once that update is in.
+     * Operations never update the state themselves: everything lands in one
+     * final update, so a cancellation either discards an outcome entirely
+     * or not at all.
      */
     private data class Outcome(
-        val status: Status,
+        val message: Message? = null,
         val next: Operation = Operation.Idle,
-        /** The operation's change to the screen, applied with [status] and [next] in one update. */
         val apply: (UiState) -> UiState = { it },
+        val then: (() -> Unit)? = null,
     )
 
+    /**
+     * Renders the preview, then reads its waveform back through Rust (the
+     * preview is a WAV like any other), so the UI can draw what the effects
+     * did. Only the clip is rendered, so the bucket count is scaled to keep
+     * the same resolution as the source waveform.
+     */
+    private suspend fun renderPreviewOutcome(playAfter: Boolean): Outcome {
+        val editing = _state.value.editing ?: throw FormInput.Invalid("Choose a WAV file first")
+        val (info, ms) = render(previewFile)
+        Log.i(TAG, "Preview rendered in $ms ms: $info")
+        val buckets = (waveformBuckets.toLong() * info.durationMs.toLong() / editing.durationMs.coerceAtLeast(1))
+            .coerceIn(1, Int.MAX_VALUE.toLong())
+        val processed = AudioTrack.load(previewFile.absolutePath).use { it.waveform(buckets.toUInt()) }
+        return Outcome(
+            apply = { s -> s.mapEditing { it.previewRendered(Rendered(info, ms, processed)) } },
+            then = if (playAfter) ::startPlayback else null,
+        )
+    }
+
     private fun startPlayback() {
+        if (_state.value.editing?.preview !is Preview.Ready) return
         try {
-            player = MediaPlayer().apply {
+            val p = MediaPlayer().apply {
                 setDataSource(previewFile.absolutePath)
-                setOnCompletionListener {
-                    stopPlayback()
-                    _state.update { it.copy(status = Status.Info("Preview finished")) }
-                }
+                setOnCompletionListener { stopPlayback() }
                 prepare()
                 start()
             }
-            _state.update { s -> s.mapEditing { it.play() }.copy(status = Status.Info("Playing preview")) }
+            player = p
+            _state.update { s -> s.mapEditing { it.play() } }
+            playheadJob = viewModelScope.launch {
+                while (isActive) {
+                    _playheadMs.value = p.currentPosition.toLong()
+                    delay(16) // about one frame
+                }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Playback failed", e)
             stopPlayback()
-            _state.update { it.copy(status = Status.Error("Playback failed: ${e.message}")) }
+            _state.update { it.copy(message = Message.Error("Playback failed: ${e.message}")) }
         }
     }
 
     private fun stopPlayback() {
-        player?.release()
-        player = null
+        releasePlayer()
         _state.update { s -> s.mapEditing { it.stop() } }
     }
 
+    private fun releasePlayer() {
+        playheadJob?.cancel()
+        playheadJob = null
+        _playheadMs.value = null
+        player?.release()
+        player = null
+    }
+
     /**
-     * Pushes the form into Rust (which validates it) and renders to [file]
+     * Pushes the edit into Rust (which validates it) and renders to [file]
      * with the async API: the render runs on a Rust thread, this coroutine
      * only suspends, and cancelling the coroutine stops the render.
      */
     private suspend fun render(file: File): Pair<RenderInfo, Long> {
         val editing = _state.value.editing ?: throw FormInput.Invalid("Choose a WAV file first")
         val t = track ?: throw FormInput.Invalid("Choose a WAV file first")
-        val f = editing.form
-        t.setTrim(
-            FormInput.parseSecondsToMs(f.trimStart, "Trim start"),
-            FormInput.parseSecondsToMs(f.trimEnd, "Trim end"),
+        val spec = editing.renderSpec()
+        t.setTrim(spec.clip.startMs.toULong(), spec.clip.endMs.toULong())
+        t.setEffectSections(
+            spec.sections.map { s ->
+                EffectSection(
+                    startMs = s.span.startMs.toULong(),
+                    endMs = s.span.endMs.toULong(),
+                    highPass = s.cutoffHz?.let(::HighPassSettings),
+                    noiseGate = s.thresholdDb?.let(::NoiseGateSettings),
+                )
+            },
         )
-        t.setHighPass(if (f.highPassEnabled) HighPassSettings(FormInput.parseNumber(f.cutoffHz, "Cutoff")) else null)
-        t.setNoiseGate(if (f.gateEnabled) NoiseGateSettings(FormInput.parseNumber(f.thresholdDb, "Threshold")) else null)
         file.parentFile!!.mkdirs()
         val start = SystemClock.elapsedRealtime()
-        val info = t.renderToFileAsync(file.absolutePath, f.outputFormat, progress)
+        val info = t.renderToFileAsync(file.absolutePath, spec.format, progress)
         return info to SystemClock.elapsedRealtime() - start
     }
 
     /**
      * Moves [from] → running → the [Outcome]'s next operation, running
      * [block] on the Rust dispatcher. Ignored unless the current operation is
-     * [from], so operations never overlap. With [onCancel] the operation is a
-     * cancellable render ([Operation.Rendering]); if it is cancelled, its
-     * outcome is discarded, even one that completed in the meantime, and
+     * [from], so operations never overlap. Any failure ends in
+     * [Operation.Idle] with an error message. With [onCancel] the operation
+     * is a cancellable render ([Operation.Rendering]); if it is cancelled,
+     * its outcome is discarded, even one that completed in the meantime, and
      * [onCancel] cleans up its files and returns the screen to show.
      */
     private fun runOperation(
@@ -276,7 +338,7 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.operation != from) return
         stopPlayback()
         val op = if (onCancel != null) Operation.Rendering(label) else Operation.Running(label)
-        _state.update { it.copy(operation = op, status = Status.Info(label)) }
+        _state.update { it.copy(operation = op) }
         current = viewModelScope.launch {
             val outcome = try {
                 withContext(rust) {
@@ -286,27 +348,29 @@ class AudioViewModel(app: Application) : AndroidViewModel(app) {
                         throw e // handled below, not a failure
                     } catch (e: AudioException) {
                         Log.w(TAG, "Rust rejected the request", e)
-                        Outcome(Status.Error(FormInput.describe(e)))
+                        Outcome(Message.Error(FormInput.describe(e)))
                     } catch (e: FormInput.Invalid) {
-                        Outcome(Status.Error(e.message.orEmpty()))
+                        Outcome(Message.Error(e.message.orEmpty()))
                     } catch (e: Exception) {
                         Log.e(TAG, "Unexpected failure", e)
-                        Outcome(Status.Error("Failed: ${e.message ?: e.javaClass.simpleName}"))
+                        Outcome(Message.Error("Failed: ${e.message ?: e.javaClass.simpleName}"))
                     }
                 }
             } catch (e: CancellationException) {
                 // The Rust render has stopped by now: UniFFI drops the future,
                 // which joins the render thread. If it had already finished,
                 // its result is discarded here and onCancel removes its file.
-                Outcome(Status.Info("Cancelled"), apply = onCancel ?: { it })
+                Outcome(Message.Info("Cancelled"), apply = onCancel ?: { it })
             }
-            _state.update { outcome.apply(it).copy(operation = outcome.next, status = outcome.status) }
+            _state.update { s ->
+                outcome.apply(s).copy(operation = outcome.next, message = outcome.message ?: s.message)
+            }
+            outcome.then?.invoke()
         }
     }
 
     override fun onCleared() {
-        player?.release()
-        player = null
+        releasePlayer()
         // Close the native track on the serial Rust dispatcher. The close then
         // runs after any load or render still in flight (cancelling
         // viewModelScope doesn't stop blocking work already running), so a

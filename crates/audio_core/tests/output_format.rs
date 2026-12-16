@@ -145,9 +145,7 @@ fn filtered_24_bit_output_keeps_low_level_detail() {
         .collect();
     write_int(&src, 1, 48_000, 24, &tone);
     let track = load(&src).unwrap();
-    track
-        .set_high_pass(Some(HighPassSettings { cutoff_hz: 100.0 }))
-        .unwrap();
+    set_effects(&track, Some(HighPassSettings { cutoff_hz: 100.0 }), None).unwrap();
 
     let (_, _, out16) = render(&track, &tmp_path(&dir, "o16.wav"), OutputFormat::Pcm16);
     let (_, _, out24) = render(&track, &tmp_path(&dir, "o24.wav"), OutputFormat::Pcm24);

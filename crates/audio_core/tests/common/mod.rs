@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use audio_core::{AudioError, AudioTrack, OutputFormat};
+use audio_core::{
+    AudioError, AudioTrack, EffectSection, HighPassSettings, NoiseGateSettings, OutputFormat,
+};
 use hound::{SampleFormat, WavSpec, WavWriter};
 
 pub fn spec16(channels: u16, sample_rate: u32) -> WavSpec {
@@ -56,6 +58,20 @@ pub fn sine(freq_hz: f32, amp: f32, frames: usize, channels: u16, rate: u32) -> 
             std::iter::repeat_n(v, channels as usize)
         })
         .collect()
+}
+
+/// Applies effects to the whole track: one section covering it.
+pub fn set_effects(
+    track: &AudioTrack,
+    high_pass: Option<HighPassSettings>,
+    noise_gate: Option<NoiseGateSettings>,
+) -> Result<(), AudioError> {
+    track.set_effect_sections(vec![EffectSection {
+        start_ms: 0,
+        end_ms: track.info().duration_ms,
+        high_pass,
+        noise_gate,
+    }])
 }
 
 pub fn load(p: &Path) -> Result<Arc<AudioTrack>, AudioError> {

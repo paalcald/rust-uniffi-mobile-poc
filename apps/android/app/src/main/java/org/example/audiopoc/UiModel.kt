@@ -3,6 +3,8 @@ package org.example.audiopoc
 import org.example.audiocore.OutputFormat
 import org.example.audiocore.RenderInfo
 import org.example.audiocore.TrackInfo
+import org.example.audiocore.Waveform
+import kotlin.math.abs
 
 /*
  * The screen's state machine, as types. Each state holds exactly the data
@@ -12,56 +14,198 @@ import org.example.audiocore.TrackInfo
  * performs side effects (Rust calls, files, MediaPlayer) and applies them.
  */
 
-/** The edit form. Raw text as typed: it is parsed only when sent to Rust, which validates it. */
-data class Form(
-    val trimStart: String,
-    val trimEnd: String,
-    val highPassEnabled: Boolean = false,
-    val cutoffHz: String = "100",
-    val gateEnabled: Boolean = false,
-    val thresholdDb: String = "-45",
-    val outputFormat: OutputFormat = OutputFormat.MATCH_SOURCE,
+/** A range `[startMs, endMs)` on the source timeline. */
+data class Span(val startMs: Long, val endMs: Long)
+
+/**
+ * The effects of one section. Settings are kept while an effect is off, so
+ * switching it back on restores them; only enabled effects reach Rust.
+ */
+data class Effects(
+    val highPass: Boolean = false,
+    val cutoffHz: Float = 120f,
+    val gate: Boolean = false,
+    val thresholdDb: Float = -45f,
 ) {
-    companion object {
-        /** A fresh form for a newly loaded track: the whole track, no filters. */
-        fun wholeTrack(info: TrackInfo) = Form(trimStart = "0", trimEnd = FormInput.formatSeconds(info.durationMs))
-    }
+    val any: Boolean get() = highPass || gate
 }
 
-/** The preview file's relation to the current form. */
+/** A section with at least one effect, as Rust receives it. Null means the effect is off. */
+data class Section(val span: Span, val cutoffHz: Float?, val thresholdDb: Float?)
+
+/**
+ * Everything a render depends on, and nothing else. Edits that leave it
+ * unchanged (choosing a tool, selecting a section, adding a cut between two
+ * sections without effects) keep the preview; any other edit makes it stale.
+ */
+data class RenderSpec(val clip: Span, val sections: List<Section>, val format: OutputFormat)
+
+/** What the waveform does on a tap. */
+enum class Tool { SELECT, CUT }
+
+/** The two ends of the clip. */
+enum class Handle { START, END }
+
+/** A finished preview render and the waveform of its output. */
+data class Rendered(val info: RenderInfo, val elapsedMs: Long, val processed: Waveform)
+
+/** The preview file's relation to the current edit. */
 sealed interface Preview {
-    /** Nothing rendered for the current form (never rendered, or the form changed since). */
+    /** Nothing rendered for the current edit (never rendered, or edited since). */
     data object None : Preview
 
-    /** The preview file matches the current form and can be played. */
-    data class Ready(val info: RenderInfo) : Preview
+    /** The preview file matches the current edit and can be played. */
+    data class Ready(val rendered: Rendered) : Preview
 
-    data class Playing(val info: RenderInfo) : Preview
+    data class Playing(val rendered: Rendered) : Preview
 }
+
+/** The rendered preview, ready or playing; null when stale. */
+val Preview.rendered: Rendered?
+    get() = when (this) {
+        is Preview.Ready -> rendered
+        is Preview.Playing -> rendered
+        Preview.None -> null
+    }
 
 sealed interface Screen {
     data object NoTrack : Screen
 
+    /**
+     * A loaded track and its edit. Two independent things live on the
+     * timeline: the **clip** (the kept range, what is rendered and
+     * exported) and the **sections** that the cuts split the track into,
+     * each with its own [Effects]. `effects` has one entry per section.
+     */
     data class Editing(
         val fileName: String,
         val info: TrackInfo,
-        val form: Form,
+        val waveform: Waveform,
+        val clip: Span = Span(0, info.durationMs.toLong()),
+        /** Sorted cut positions, strictly inside the track. */
+        val cuts: List<Long> = emptyList(),
+        val effects: List<Effects> = listOf(Effects()),
+        /** Index of the selected section, whose effects the panel edits. */
+        val selected: Int = 0,
+        val format: OutputFormat = OutputFormat.MATCH_SOURCE,
+        val tool: Tool = Tool.SELECT,
         val preview: Preview = Preview.None,
     ) : Screen {
-        /** Any form change makes the preview stale. */
-        fun edit(change: (Form) -> Form): Editing = copy(form = change(form), preview = Preview.None)
+        val durationMs: Long get() = info.durationMs.toLong()
 
-        fun previewRendered(info: RenderInfo): Editing = copy(preview = Preview.Ready(info))
+        /** The sections between consecutive cuts, covering the whole track. */
+        val sections: List<Span> get() = (listOf(0L) + cuts + durationMs).zipWithNext(::Span)
+
+        val selectedSpan: Span get() = sections[selected]
+
+        val selectedEffects: Effects get() = effects[selected]
+
+        fun renderSpec(): RenderSpec = RenderSpec(
+            clip = clip,
+            sections = sections.zip(effects).filter { (_, e) -> e.any }.map { (span, e) ->
+                Section(span, e.cutoffHz.takeIf { e.highPass }, e.thresholdDb.takeIf { e.gate })
+            },
+            format = format,
+        )
+
+        fun withTool(t: Tool): Editing = copy(tool = t)
+
+        /** A tap on the waveform at [ms]; [toleranceMs] is a finger's width on the timeline. */
+        fun tap(ms: Long, toleranceMs: Long): Editing = when (tool) {
+            Tool.SELECT -> select(sectionAt(ms))
+            Tool.CUT -> toggleCut(ms, toleranceMs)
+        }
+
+        /** The section containing [ms]; times past either end belong to the nearest section. */
+        fun sectionAt(ms: Long): Int = sections.indexOfFirst { ms < it.endMs }.let { if (it < 0) sections.lastIndex else it }
+
+        fun select(index: Int): Editing = copy(selected = index.coerceIn(sections.indices))
+
+        /** Removes the cut nearest to [ms] if one is within [toleranceMs], or adds one there. */
+        fun toggleCut(ms: Long, toleranceMs: Long): Editing {
+            val nearest = cuts.indices.minByOrNull { abs(cuts[it] - ms) }
+            return when {
+                nearest != null && abs(cuts[nearest] - ms) <= toleranceMs -> removeCut(nearest)
+                // Too close to an end of the track to leave a usable section.
+                ms <= toleranceMs || ms >= durationMs - toleranceMs -> this
+                else -> addCut(ms)
+            }
+        }
+
+        /** Splits the section containing [ms] in two; both halves keep its effects. */
+        private fun addCut(ms: Long): Editing {
+            val i = sectionAt(ms)
+            return changed(
+                copy(
+                    cuts = (cuts + ms).sorted(),
+                    effects = effects.take(i + 1) + effects[i] + effects.drop(i + 1),
+                    selected = if (selected > i) selected + 1 else selected,
+                ),
+            )
+        }
+
+        /**
+         * Merges the sections on both sides of cut [k]. The merged section
+         * keeps the left one's effects, or the right one's if the left had
+         * none, so removing a cut never silently drops an effect when one
+         * side has none.
+         */
+        private fun removeCut(k: Int): Editing {
+            val merged = effects[k].takeIf { it.any } ?: effects[k + 1]
+            return changed(
+                copy(
+                    cuts = cuts.filterIndexed { i, _ -> i != k },
+                    effects = effects.take(k) + merged + effects.drop(k + 2),
+                    selected = if (selected > k) selected - 1 else selected,
+                ),
+            )
+        }
+
+        /** Removes every cut, merging all sections by the same rule as [removeCut]. */
+        fun clearCuts(): Editing =
+            changed(copy(cuts = emptyList(), effects = listOf(effects.firstOrNull { it.any } ?: Effects()), selected = 0))
+
+        fun editEffects(change: (Effects) -> Effects): Editing =
+            changed(copy(effects = effects.mapIndexed { i, e -> if (i == selected) change(e) else e }))
+
+        /** Drags a clip handle to [ms], keeping the clip at least [MIN_CLIP_MS] long and inside the track. */
+        fun moveHandle(handle: Handle, ms: Long): Editing = changed(
+            copy(
+                clip = when (handle) {
+                    Handle.START -> clip.copy(startMs = ms.coerceIn(0, (clip.endMs - MIN_CLIP_MS).coerceAtLeast(0)))
+                    Handle.END -> clip.copy(endMs = ms.coerceIn((clip.startMs + MIN_CLIP_MS).coerceAtMost(durationMs), durationMs))
+                },
+            ),
+        )
+
+        /** Keeps only the selected section: the clip becomes its range. */
+        fun clipToSelection(): Editing = changed(copy(clip = selectedSpan))
+
+        /** A clip typed exactly. Not checked here: Rust validates it when rendering. */
+        fun withClip(span: Span): Editing = changed(copy(clip = span))
+
+        fun withFormat(f: OutputFormat): Editing = changed(copy(format = f))
+
+        /** [next], with the preview dropped if the edit changed what a render would produce. */
+        private fun changed(next: Editing): Editing =
+            if (next.renderSpec() == renderSpec()) next else next.copy(preview = Preview.None)
+
+        fun previewRendered(r: Rendered): Editing = copy(preview = Preview.Ready(r))
 
         /** Only a ready preview can start playing. */
         fun play(): Editing = when (val p = preview) {
-            is Preview.Ready -> copy(preview = Preview.Playing(p.info))
+            is Preview.Ready -> copy(preview = Preview.Playing(p.rendered))
             else -> this
         }
 
         fun stop(): Editing = when (val p = preview) {
-            is Preview.Playing -> copy(preview = Preview.Ready(p.info))
+            is Preview.Playing -> copy(preview = Preview.Ready(p.rendered))
             else -> this
+        }
+
+        companion object {
+            /** The shortest clip the handles allow. Rust needs at least one frame; 10 ms keeps both handles grabbable. */
+            const val MIN_CLIP_MS = 10L
         }
     }
 }
@@ -97,26 +241,24 @@ sealed interface Operation {
     data class ExportDialogOpen(val render: RenderInfo) : Operation
 }
 
-sealed interface Status {
+/** A one-off message for the user, shown once (as a snackbar) and then cleared. */
+sealed interface Message {
     val text: String
 
-    data class Info(override val text: String) : Status
+    data class Info(override val text: String) : Message
 
-    data class Error(override val text: String) : Status
+    data class Error(override val text: String) : Message
 }
 
 data class UiState(
     val screen: Screen = Screen.NoTrack,
     val operation: Operation = Operation.Idle,
-    val status: Status = Status.Info("Ready"),
+    val message: Message? = null,
 ) {
     val editing: Screen.Editing? get() = screen as? Screen.Editing
 
-    /** Form controls and actions are usable only with a track and nothing running. */
+    /** Edits and actions are possible only with a track and nothing running. */
     val canEdit: Boolean get() = editing != null && operation == Operation.Idle
-
-    val canPlay: Boolean
-        get() = operation == Operation.Idle && editing?.preview.let { it is Preview.Ready || it is Preview.Playing }
 
     /** Applies [change] to the editing state, if any. */
     fun mapEditing(change: (Screen.Editing) -> Screen.Editing): UiState =
